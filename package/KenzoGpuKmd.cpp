@@ -32,11 +32,13 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
 extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 void kenzo_gpu_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_KenzoAccelerator.cpp");
@@ -1143,29 +1145,42 @@ extern "C" bool kenzo_gpu_kmd_publish(uintptr_t gpuBase,
     gHw.published = true;
 
     // Load Apple's IOGPUFamily kext so IOAcceleratorES::gMetaClass exists, then
-    // late-initialize and publish our AGXAccelerator (subclass of IOAcceleratorES).
+    // late-initialize (inside preModLoad/postModLoad so OSMetaClass converts the
+    // raw C-string className to an OSSymbol) and publish our AGXAccelerator.
     const kern_return_t kret = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
     IOLog("KenzoGpuKmd: OSKextLoad(IOGPUFamily) kr=0x%x\n", static_cast<unsigned>(kret));
     if (kret == KERN_SUCCESS) {
-        kenzo_gpu_accelerator_static_init();
-        IOService *accel = kenzo_gpu_accelerator_allocate();
-        IOService *platform = IOService::getPlatform();
-        if (accel && platform && accel->init() && accel->attach(platform)) {
-            accel->setName("AGXAccelerator");
-            accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
-            accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
-            OSNumber *chipNum = OSNumber::withNumber(static_cast<uint64_t>(A510_CHIP_ID_EXPECTED), 32);
-            if (chipNum) {
-                accel->setProperty("NativeAdrenoChipId", chipNum);
-                chipNum->release();
-            }
-            accel->registerService();
-            gHw.accel = accel;
-            kenzo_gpu_kmd_stats[0] = 1U;
-            IOLog("KenzoGpuKmd: AGXAccelerator (Adreno 510) published -> MetalPluginName=NativeAdrenoMetal\n");
+        void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (!modHandle) {
+            IOLog("KenzoGpuKmd: preModLoad(AGXAccelerator) failed\n");
         } else {
-            IOLog("KenzoGpuKmd: AGXAccelerator init/attach failed (accel=%p plat=%p)\n", accel, platform);
-            OSSafeReleaseNULL(accel);
+            kenzo_gpu_accelerator_static_init();
+            const kern_return_t postKr = OSMetaClass::postModLoad(modHandle);
+            if (postKr != KERN_SUCCESS) {
+                IOLog("KenzoGpuKmd: postModLoad(AGXAccelerator) failed kr=0x%x\n", static_cast<unsigned>(postKr));
+            } else {
+                IOService *accel = kenzo_gpu_accelerator_allocate();
+                IOService *platform = IOService::getPlatform();
+                if (accel && platform && accel->init() && accel->attach(platform)) {
+                    accel->setName("AGXAccelerator");
+                    accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
+                    accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+                    accel->setProperty("NativeSandboxGrantProcess",
+                                       "backboardd,SpringBoard,adrenoprobed,iconservicesagent,CoreServicesUIAgent,Preferences,MobileSafari,mediaserverd,MTLCompilerService,WindowServer");
+                    OSNumber *chipNum = OSNumber::withNumber(static_cast<uint64_t>(A510_CHIP_ID_EXPECTED), 32);
+                    if (chipNum) {
+                        accel->setProperty("NativeAdrenoChipId", chipNum);
+                        chipNum->release();
+                    }
+                    accel->registerService();
+                    gHw.accel = accel;
+                    kenzo_gpu_kmd_stats[0] = 1U;
+                    IOLog("KenzoGpuKmd: AGXAccelerator (Adreno 510) published -> MetalPluginName=NativeAdrenoMetal\n");
+                } else {
+                    IOLog("KenzoGpuKmd: AGXAccelerator init/attach failed (accel=%p plat=%p)\n", accel, platform);
+                    OSSafeReleaseNULL(accel);
+                }
+            }
         }
     }
 
