@@ -530,15 +530,19 @@ extern "C" void kenzo_gpu_probe_run(void)
     }
     wr32(gcc, kGccOxiliGxClamp, rd32(gcc, kGccOxiliGxClamp) & ~1U);
 
-    // Optional GPU clock boost at Nominal 965 mV (kenzo-gpu-clk=1: 200 MHz GPLL0/4, =2: 266 MHz GPLL0/3)
-    unsigned gpuClk = 0;
+    // Stock GPU clock at Nominal 965 mV (default=2: 266.67 MHz GPLL0/3, =1: 200 MHz GPLL0/4,
+    // =3: 400 MHz GPLL0/2 [stock Nominal 965 mV corner covers up to 432 MHz in Kenzo DTB], =0: 19.2 MHz XO)
+    unsigned gpuClk = 2U;
     PE_parse_boot_argn("kenzo-gpu-clk", &gpuClk, sizeof(gpuClk));
-    if (gpuClk == 1U || gpuClk == 2U) {
-        const uint32_t cfgVal = (gpuClk == 2U) ? 0x00000105U : 0x00000107U; // GPLL0(800MHz): /3=266MHz or /4=200MHz
+    if (gpuClk >= 1U && gpuClk <= 3U) {
+        const uint32_t cfgVal = (gpuClk == 3U) ? 0x00000103U
+                              : (gpuClk == 2U) ? 0x00000105U
+                                               : 0x00000107U;
+        const char *label = (gpuClk == 3U) ? "400MHz" : (gpuClk == 2U) ? "266MHz" : "200MHz";
         wr32(gcc, kGccGfx3dCfgRcgr, cfgVal);
         wr32(gcc, kGccGfx3dCmdRcgr, rd32(gcc, kGccGfx3dCmdRcgr) | 1U);
         for (uint32_t i = 0; i < 1000U && (rd32(gcc, kGccGfx3dCmdRcgr) & 1U); ++i) { IODelay(1); }
-        IOLog("KenzoGpuProbe: GPU clock boosted cfg=0x%x (%s)\n", cfgVal, (gpuClk == 2U) ? "266MHz" : "200MHz");
+        IOLog("KenzoGpuProbe: GPU clock set cfg=0x%x (%s)\n", cfgVal, label);
     }
 
     // Step 3: Vote SMMU clocks (BIT 1,2,3,10,13,20) + record exact CBCR status + enable 6 Oxili clocks

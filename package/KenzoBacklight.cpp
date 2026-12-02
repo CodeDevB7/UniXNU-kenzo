@@ -45,6 +45,17 @@ constexpr uint32_t kFadeStepMs   = 16U;
 const OSMetaClass *gAppleBacklightClass = nullptr;
 volatile uint32_t gImpersonating = 0;
 volatile uint32_t gDisplayPowerOn = 1U;
+uint64_t gBootGraceDeadlineNs = 0ULL;
+
+static bool inBootGrace(void)
+{
+    if (gBootGraceDeadlineNs == 0ULL) {
+        return false;
+    }
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    return nowNs < gBootGraceDeadlineNs;
+}
 
 } // namespace
 
@@ -104,15 +115,19 @@ bool KenzoBacklight::applyHardwareLevel(uint32_t level)
         level = kMaxLevel;
     }
     if (level == 0) {
-        const uint8_t off = 0x00U;
-        if (!kenzo_spmi::writeBytes(ctrlCh, kRegModEn, &off, 1)) {
-            __atomic_fetch_add(&kenzo_backlight_stats[4], 1, __ATOMIC_RELAXED);
-            return false;
+        if (inBootGrace()) {
+            level = lastActiveLevel >= kMinVisible ? lastActiveLevel : 2048U;
+        } else {
+            const uint8_t off = 0x00U;
+            if (!kenzo_spmi::writeBytes(ctrlCh, kRegModEn, &off, 1)) {
+                __atomic_fetch_add(&kenzo_backlight_stats[4], 1, __ATOMIC_RELAXED);
+                return false;
+            }
+            modEnabled = false;
+            currentLevel = 0;
+            kenzo_backlight_stats[2] = 0;
+            return true;
         }
-        modEnabled = false;
-        currentLevel = 0;
-        kenzo_backlight_stats[2] = 0;
-        return true;
     }
 
     const uint8_t brt[2] = {
@@ -309,6 +324,13 @@ bool KenzoBacklight::startBacklight()
     }
 
     gKenzoBacklight = this;
+    unsigned graceSec = 120U;
+    PE_parse_boot_argn("backlight-grace", &graceSec, sizeof(graceSec));
+    if (graceSec > 0U) {
+        uint64_t nowNs = 0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        gBootGraceDeadlineNs = nowNs + static_cast<uint64_t>(graceSec) * 1000000000ULL;
+    }
     registerService();
     IOLog("KenzoBacklight: WLED4 online arb=0x%x apids=%d/%d mod=0x%x level=%u/4095 st=%d\n",
           arbVer, ctrlCh.apid, sinkCh.apid, modVal, currentLevel, kenzo_backlight_stats[0]);
