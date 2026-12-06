@@ -597,15 +597,17 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
                 static_cast<mach_vm_size_t>(mapBytes),
                 kIODirectionInOut,
                 kernel_task);
-            if (!found) {
+            if (!found || found->prepare() != kIOReturnSuccess) {
+                OSSafeReleaseNULL(found);
                 return kIOReturnNoMemory;
             }
             if (options) {
-                *options = kIOMapWriteCombineCache;
+                *options = kIOMapAnywhere | kIOMapWriteCombineCache;
             }
         } else {
-            // Exact UniXNU NativeAdrenoPublish.cpp idiom: raw physical span with kIOMapInhibitCache
-            // so userspace writes go straight to DRAM coherent with non-cacheable Adreno 510 DMA.
+            // Raw physical span with kIOMapWriteCombineCache matching a510_knl_darwin.c
+            // A510_MAP_WRITE_COMBINE (0x401): avoids cache-mode OR conflict (0x100|0x400=0x500!)
+            // and gives uncached write-combining coherent with Adreno 510 DMA.
             IOAddressRange range = { mapPa, mapBytes };
             found = IOMemoryDescriptor::withAddressRanges(
                 &range, 1U,
@@ -615,7 +617,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
                 return kIOReturnNoMemory;
             }
             if (options) {
-                *options = kIOMapAnywhere | kIOMapInhibitCache;
+                *options = kIOMapAnywhere | kIOMapWriteCombineCache;
             }
         }
         *memory = found;
@@ -625,7 +627,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
         return kIOReturnNotFound;
     }
     if (options) {
-        *options = kIOMapAnywhere | kIOMapInhibitCache;
+        *options = kIOMapAnywhere | kIOMapWriteCombineCache;
     }
     *memory = found;
     return kIOReturnSuccess;
@@ -1354,8 +1356,20 @@ static bool runKmdSelfTest()
             ok = (gotVal == 0xA510ABCDU);
         }
     }
-    OSSafeReleaseNULL(scMd);
-    OSSafeReleaseNULL(ibMd);
+    if (scMd) {
+        if (gHw.poolSlabCount > 0U) {
+            scMd->complete();
+        }
+        scMd->release();
+        scMd = nullptr;
+    }
+    if (ibMd) {
+        if (gHw.poolSlabCount > 0U) {
+            ibMd->complete();
+        }
+        ibMd->release();
+        ibMd = nullptr;
+    }
     uc->clientClose();
     uc->release();
 
