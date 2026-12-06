@@ -614,6 +614,8 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
                 static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryTypePhysical64),
                 nullptr);
             if (!found) {
+                IOLog("KenzoGpuKmd: clientMemoryForType physical64 failed pa=0x%llx sz=%llu\n",
+                      static_cast<unsigned long long>(mapPa), static_cast<unsigned long long>(mapBytes));
                 return kIOReturnNoMemory;
             }
             if (options) {
@@ -937,8 +939,13 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         memcpy(&req, inBuf, sizeof(req));
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
-        if (!bo || bo->imported || !bo->dmaDesc) {
+        if (!bo || bo->imported || (bo->poolSlab < 0 && !bo->dmaDesc)) {
             IOLockUnlock(clientLock);
+            IOLog("KenzoGpuKmd: BoCpuMap refused h=%llu bo=%p imp=%d slab=%d desc=%p\n",
+                  static_cast<unsigned long long>(req.handle), bo,
+                  bo ? static_cast<int>(bo->imported) : -1,
+                  bo ? bo->poolSlab : -2,
+                  bo ? bo->dmaDesc : nullptr);
             return bo ? kIOReturnUnsupported : kIOReturnNotFound;
         }
         if (!bo->cpuMapped) {
