@@ -74,8 +74,26 @@ constexpr uint32_t kTunnelMagic   = 0x4E544E4CU; // 'NTNL'
 constexpr uint32_t kTunnelProbe   = 0xFFFFFFFFU;
 
 constexpr uint64_t kMaxBoBytes    = 64ULL * 1024ULL * 1024ULL; // 64 MiB max per BO on 2 GiB Kenzo
-constexpr uint32_t kMaxClientBos  = 256U;
+constexpr uint32_t kMaxClientBos  = 1024U;
 constexpr uint32_t kMaxQueues     = 16U;
+
+// Pre-reserved early-boot contiguous physical GPU DMA pool (< 4 GiB).
+// iPadOS fragments all 2 GiB of RAM shortly after launchd starts, causing
+// vm_page_find_contiguous(1024) (4 MiB) to scan 300k+ pages and fail.
+// Reserving 3 x 24 MiB = 72 MiB BEFORE launchd gives instant O(1)-like
+// contiguous DMA for every metal2vulkan pool block & 1080p IOSurface bounce.
+constexpr uint32_t kDmaPoolMaxSlabs     = 4U;
+constexpr uint32_t kDmaPoolSlabPagesMax = 6144U; // 24 MiB = 6144 x 4 KiB pages
+constexpr uint32_t kDmaPoolBitmapBytes  = kDmaPoolSlabPagesMax / 8U; // 768 B per slab
+
+struct GpuDmaSlab {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    uint8_t *va = nullptr;
+    uint64_t pa = 0;
+    uint32_t totalPages = 0;
+    uint32_t usedPages = 0;
+    uint8_t bitmap[kDmaPoolBitmapBytes] = {};
+};
 
 struct GpuHwGlobal {
     bool published = false;
@@ -91,9 +109,146 @@ struct GpuHwGlobal {
     uint32_t retiredFence = 0;
     uint64_t faults = 0;
     uint64_t suspends = 0;
+    IOLock *poolLock = nullptr;
+    uint32_t poolSlabCount = 0;
+    GpuDmaSlab poolSlabs[kDmaPoolMaxSlabs] = {};
 };
 
 GpuHwGlobal gHw;
+
+static void initBootDmaPool()
+{
+    gHw.poolLock = IOLockAlloc();
+    if (!gHw.poolLock) {
+        return;
+    }
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                              static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+                              static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    // Reserve up to 72 MiB across 3 x 24 MiB slabs (falling back to 16 MiB / 8 MiB if tight).
+    static const uint32_t kTryMb[3] = { 24U, 16U, 8U };
+    uint32_t totalMb = 0U;
+    for (uint32_t s = 0U; s < kDmaPoolMaxSlabs && totalMb < 72U; ++s) {
+        IOBufferMemoryDescriptor *desc = nullptr;
+        uint32_t gotBytes = 0U;
+        for (uint32_t t = 0U; t < 3U; ++t) {
+            const uint32_t wantBytes = kTryMb[t] * 1024U * 1024U;
+            if ((totalMb + kTryMb[t]) > 72U && t < 2U) {
+                continue;
+            }
+            desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task, opts, static_cast<mach_vm_size_t>(wantBytes), 0xFFFFF000ULL);
+            if (desc && desc->prepare() == kIOReturnSuccess) {
+                IOByteCount segLen = 0;
+                const uint64_t pa = static_cast<uint64_t>(desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
+                uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+                if (va && pa && segLen >= wantBytes && (pa + wantBytes) <= 0x100000000ULL) {
+                    GpuDmaSlab &slab = gHw.poolSlabs[gHw.poolSlabCount++];
+                    slab.desc = desc;
+                    slab.va = va;
+                    slab.pa = pa;
+                    slab.totalPages = wantBytes >> 12;
+                    slab.usedPages = 0U;
+                    memset(slab.bitmap, 0, sizeof(slab.bitmap));
+                    gotBytes = wantBytes;
+                    break;
+                }
+            }
+            if (desc) {
+                desc->complete();
+                desc->release();
+                desc = nullptr;
+            }
+        }
+        if (gotBytes == 0U) {
+            break;
+        }
+        totalMb += (gotBytes >> 20);
+    }
+    IOLog("KenzoGpuKmd: pre-reserved %u MiB contiguous GPU DMA pool (%u slabs)\n",
+          totalMb, gHw.poolSlabCount);
+}
+
+static inline bool poolPageUsed(const GpuDmaSlab &slab, uint32_t p)
+{
+    return (slab.bitmap[p >> 3] & (1U << (p & 7U))) != 0U;
+}
+
+static inline void poolSetPage(GpuDmaSlab &slab, uint32_t p, bool used)
+{
+    if (used) {
+        slab.bitmap[p >> 3] |= static_cast<uint8_t>(1U << (p & 7U));
+    } else {
+        slab.bitmap[p >> 3] &= static_cast<uint8_t>(~(1U << (p & 7U)));
+    }
+}
+
+static bool dmaPoolAlloc(uint64_t bytes,
+                         uint32_t alignLog2,
+                         int32_t *outSlab,
+                         uint32_t *outStartPage,
+                         uint32_t *outNumPages,
+                         uint64_t *outPa,
+                         uint8_t **outVa)
+{
+    if (!gHw.poolLock || gHw.poolSlabCount == 0U || bytes == 0ULL) {
+        return false;
+    }
+    const uint32_t numPages = static_cast<uint32_t>((bytes + 4095ULL) >> 12);
+    const uint32_t alignPages = (alignLog2 > 12U) ? (1U << (alignLog2 - 12U)) : 1U;
+    IOLockLock(gHw.poolLock);
+    for (uint32_t s = 0U; s < gHw.poolSlabCount; ++s) {
+        GpuDmaSlab &slab = gHw.poolSlabs[s];
+        if (numPages > (slab.totalPages - slab.usedPages)) {
+            continue;
+        }
+        const uint32_t basePageMod = static_cast<uint32_t>((slab.pa >> 12) & (alignPages - 1U));
+        uint32_t start = (basePageMod == 0U) ? 0U : (alignPages - basePageMod);
+        while (start + numPages <= slab.totalPages) {
+            uint32_t run = 0U;
+            while (run < numPages && !poolPageUsed(slab, start + run)) {
+                ++run;
+            }
+            if (run == numPages) {
+                for (uint32_t k = 0U; k < numPages; ++k) {
+                    poolSetPage(slab, start + k, true);
+                }
+                slab.usedPages += numPages;
+                *outSlab = static_cast<int32_t>(s);
+                *outStartPage = start;
+                *outNumPages = numPages;
+                *outPa = slab.pa + (static_cast<uint64_t>(start) << 12);
+                *outVa = slab.va + (static_cast<size_t>(start) << 12);
+                IOLockUnlock(gHw.poolLock);
+                return true;
+            }
+            const uint32_t next = start + run + 1U;
+            // Advance to next aligned page >= next
+            const uint32_t rem = (next + basePageMod) & (alignPages - 1U);
+            start = (rem == 0U) ? next : (next + (alignPages - rem));
+        }
+    }
+    IOLockUnlock(gHw.poolLock);
+    return false;
+}
+
+static void dmaPoolFree(int32_t slabIdx, uint32_t startPage, uint32_t numPages)
+{
+    if (!gHw.poolLock || slabIdx < 0 || static_cast<uint32_t>(slabIdx) >= gHw.poolSlabCount || numPages == 0U) {
+        return;
+    }
+    IOLockLock(gHw.poolLock);
+    GpuDmaSlab &slab = gHw.poolSlabs[slabIdx];
+    for (uint32_t k = 0U; k < numPages && (startPage + k) < slab.totalPages; ++k) {
+        if (poolPageUsed(slab, startPage + k)) {
+            poolSetPage(slab, startPage + k, false);
+            if (slab.usedPages > 0U) {
+                --slab.usedPages;
+            }
+        }
+    }
+    IOLockUnlock(gHw.poolLock);
+}
 
 static inline uint32_t hwRd32(uintptr_t base, uint32_t dwordOff)
 {
@@ -163,11 +318,14 @@ struct KmdClientBo {
     bool bounced;
     bool mapped;
     bool cpuMapped;
+    int32_t poolSlab;      // >= 0 if backed by pre-reserved boot DMA pool
+    uint32_t poolStartPage;
+    uint32_t poolNumPages;
     uint64_t handle;
     uint64_t bytes;
     uint64_t pa;
     uint32_t cpuToken;
-    IOBufferMemoryDescriptor *dmaDesc; // Backing buffer (owned or bounce)
+    IOBufferMemoryDescriptor *dmaDesc; // Backing buffer (if not from pool)
     IOMemoryDescriptor *userDesc;      // Wired user range (for imported BOs)
     uint8_t *dmaVa;
     uint32_t metaLen;
@@ -255,6 +413,9 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask,
         clientLock = nullptr;
         return false;
     }
+    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
+        bos[i].poolSlab = -1;
+    }
     return true;
 }
 
@@ -302,6 +463,10 @@ void AGXDeviceUserClient::releaseBo(KmdClientBo *bo)
     if (!bo || !bo->inUse) {
         return;
     }
+    if (bo->poolSlab >= 0) {
+        dmaPoolFree(bo->poolSlab, bo->poolStartPage, bo->poolNumPages);
+        bo->poolSlab = -1;
+    }
     if (bo->dmaDesc) {
         bo->dmaDesc->complete();
         bo->dmaDesc->release();
@@ -313,6 +478,7 @@ void AGXDeviceUserClient::releaseBo(KmdClientBo *bo)
         bo->userDesc = nullptr;
     }
     memset(bo, 0, sizeof(*bo));
+    bo->poolSlab = -1;
 }
 
 void AGXDeviceUserClient::releaseAllBos()
@@ -332,6 +498,7 @@ void AGXDeviceUserClient::syncImportedToDma()
     if (!bos) {
         return;
     }
+    const bool isKernelClient = (clientTask == kernel_task);
     for (uint32_t i = 0; i < kMaxClientBos; ++i) {
         KmdClientBo &bo = bos[i];
         if (!bo.inUse) {
@@ -340,10 +507,11 @@ void AGXDeviceUserClient::syncImportedToDma()
         if (bo.bounced && bo.userDesc && bo.dmaVa) {
             (void)bo.userDesc->readBytes(0, bo.dmaVa, static_cast<IOByteCount>(bo.bytes));
             flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
-        } else if (bo.dmaVa && bo.bytes > 0ULL) {
+        } else if (isKernelClient && bo.dmaVa && bo.bytes > 0ULL) {
             flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
         }
     }
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 void AGXDeviceUserClient::syncDmaToImported()
@@ -351,14 +519,17 @@ void AGXDeviceUserClient::syncDmaToImported()
     if (!bos) {
         return;
     }
+    const bool isKernelClient = (clientTask == kernel_task);
     for (uint32_t i = 0; i < kMaxClientBos; ++i) {
         KmdClientBo &bo = bos[i];
         if (!bo.inUse || !bo.dmaVa) {
             continue;
         }
-        flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
         if (bo.bounced && bo.userDesc) {
+            flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
             (void)bo.userDesc->writeBytes(0, bo.dmaVa, static_cast<IOByteCount>(bo.bytes));
+        } else if (isKernelClient) {
+            flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
         }
     }
 }
@@ -400,19 +571,61 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
     *memory = nullptr;
     IOLockLock(clientLock);
     IOMemoryDescriptor *found = nullptr;
+    uint64_t mapPa = 0ULL;
+    uint64_t mapBytes = 0ULL;
+    uint8_t *mapVa = nullptr;
+    bool fromPool = false;
     for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (bos[i].inUse && !bos[i].imported && bos[i].cpuMapped && bos[i].cpuToken == type && bos[i].dmaDesc) {
-            found = bos[i].dmaDesc;
-            found->retain();
+        if (bos[i].inUse && !bos[i].imported && bos[i].cpuMapped && bos[i].cpuToken == type) {
+            if (bos[i].poolSlab >= 0) {
+                fromPool = true;
+                mapPa = bos[i].pa;
+                mapBytes = bos[i].bytes;
+                mapVa = bos[i].dmaVa;
+            } else if (bos[i].dmaDesc) {
+                found = bos[i].dmaDesc;
+                found->retain();
+            }
             break;
         }
     }
     IOLockUnlock(clientLock);
+    if (fromPool) {
+        if (clientTask == kernel_task) {
+            found = IOMemoryDescriptor::withAddressRange(
+                reinterpret_cast<mach_vm_address_t>(mapVa),
+                static_cast<mach_vm_size_t>(mapBytes),
+                kIODirectionInOut,
+                kernel_task);
+            if (!found) {
+                return kIOReturnNoMemory;
+            }
+            if (options) {
+                *options = kIOMapWriteCombineCache;
+            }
+        } else {
+            // Exact UniXNU NativeAdrenoPublish.cpp idiom: raw physical span with kIOMapInhibitCache
+            // so userspace writes go straight to DRAM coherent with non-cacheable Adreno 510 DMA.
+            IOAddressRange range = { mapPa, mapBytes };
+            found = IOMemoryDescriptor::withAddressRanges(
+                &range, 1U,
+                static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryTypePhysical64),
+                nullptr);
+            if (!found) {
+                return kIOReturnNoMemory;
+            }
+            if (options) {
+                *options = kIOMapAnywhere | kIOMapInhibitCache;
+            }
+        }
+        *memory = found;
+        return kIOReturnSuccess;
+    }
     if (!found) {
         return kIOReturnNotFound;
     }
     if (options) {
-        *options = kIOMapWriteCombineCache;
+        *options = kIOMapAnywhere | kIOMapInhibitCache;
     }
     *memory = found;
     return kIOReturnSuccess;
@@ -506,23 +719,37 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
             req.align_log2 < 12U || req.align_log2 > 24U) {
             return kIOReturnBadArgument;
         }
-        const uint64_t alignMask = ~((1ULL << req.align_log2) - 1ULL) & 0xFFFFFFFFULL;
-        const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
-                                  static_cast<IOOptionBits>(kIOMemoryMapperNone) |
-                                  static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-        IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, opts, static_cast<mach_vm_size_t>(req.bytes), alignMask);
-        if (!desc || desc->prepare() != kIOReturnSuccess) {
-            OSSafeReleaseNULL(desc);
-            return kIOReturnNoMemory;
-        }
-        IOByteCount segLen = 0;
-        const uint64_t pa = static_cast<uint64_t>(desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
-        uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
-        if (!va || !pa || segLen < req.bytes || (pa + req.bytes) > 0x100000000ULL) {
-            desc->complete();
-            desc->release();
-            return kIOReturnNoMemory;
+
+        int32_t poolSlab = -1;
+        uint32_t poolStart = 0U, poolPages = 0U;
+        uint64_t pa = 0ULL;
+        uint8_t *va = nullptr;
+        IOBufferMemoryDescriptor *desc = nullptr;
+
+        if (!dmaPoolAlloc(req.bytes, req.align_log2, &poolSlab, &poolStart, &poolPages, &pa, &va)) {
+            // Only fall back to kernel contiguous allocator for small BOs (<= 256 KiB)
+            // to avoid stalling 5+ seconds in vm_page_find_contiguous on fragmented 2 GiB RAM.
+            if (req.bytes > (256ULL * 1024ULL)) {
+                return kIOReturnNoMemory;
+            }
+            const uint64_t alignMask = ~((1ULL << req.align_log2) - 1ULL) & 0xFFFFFFFFULL;
+            const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                                      static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+                                      static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+            desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task, opts, static_cast<mach_vm_size_t>(req.bytes), alignMask);
+            if (!desc || desc->prepare() != kIOReturnSuccess) {
+                OSSafeReleaseNULL(desc);
+                return kIOReturnNoMemory;
+            }
+            IOByteCount segLen = 0;
+            pa = static_cast<uint64_t>(desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
+            va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+            if (!va || !pa || segLen < req.bytes || (pa + req.bytes) > 0x100000000ULL) {
+                desc->complete();
+                desc->release();
+                return kIOReturnNoMemory;
+            }
         }
         memset(va, 0, static_cast<size_t>(req.bytes));
         flush_dcache64(reinterpret_cast<addr64_t>(va), static_cast<unsigned>(req.bytes), FALSE);
@@ -531,11 +758,19 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         KmdClientBo *slot = allocSlot();
         if (!slot) {
             IOLockUnlock(clientLock);
-            desc->complete();
-            desc->release();
+            if (poolSlab >= 0) {
+                dmaPoolFree(poolSlab, poolStart, poolPages);
+            }
+            if (desc) {
+                desc->complete();
+                desc->release();
+            }
             return kIOReturnNoResources;
         }
         slot->inUse = true;
+        slot->poolSlab = poolSlab;
+        slot->poolStartPage = poolStart;
+        slot->poolNumPages = poolPages;
         slot->handle = nextHandle++;
         slot->bytes = req.bytes;
         slot->pa = pa;
@@ -573,31 +808,40 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         IOByteCount segLen = 0;
         const uint64_t firstPa = static_cast<uint64_t>(uDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
         bool bounced = false;
+        int32_t poolSlab = -1;
+        uint32_t poolStart = 0U, poolPages = 0U;
         uint64_t dmaPa = firstPa;
         IOBufferMemoryDescriptor *bounceDesc = nullptr;
         uint8_t *bounceVa = nullptr;
 
         if (!firstPa || segLen < req.bytes || (firstPa + req.bytes) > 0x100000000ULL) {
-            // Scattered IOSurface / user buffer: allocate contiguous < 4 GiB DMA bounce buffer.
-            const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
-                                      static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-            bounceDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task, opts, static_cast<mach_vm_size_t>(req.bytes), 0xFFFFF000ULL);
-            if (!bounceDesc || bounceDesc->prepare() != kIOReturnSuccess) {
-                OSSafeReleaseNULL(bounceDesc);
-                uDesc->complete();
-                uDesc->release();
-                return kIOReturnNoMemory;
-            }
-            IOByteCount bLen = 0;
-            dmaPa = static_cast<uint64_t>(bounceDesc->getPhysicalSegment(0, &bLen, kIOMemoryMapperNone));
-            bounceVa = static_cast<uint8_t *>(bounceDesc->getBytesNoCopy());
-            if (!bounceVa || !dmaPa || bLen < req.bytes || (dmaPa + req.bytes) > 0x100000000ULL) {
-                bounceDesc->complete();
-                bounceDesc->release();
-                uDesc->complete();
-                uDesc->release();
-                return kIOReturnNoMemory;
+            // Scattered IOSurface / user buffer: allocate contiguous < 4 GiB DMA bounce buffer from pool.
+            if (!dmaPoolAlloc(req.bytes, 12U, &poolSlab, &poolStart, &poolPages, &dmaPa, &bounceVa)) {
+                if (req.bytes > (256ULL * 1024ULL)) {
+                    uDesc->complete();
+                    uDesc->release();
+                    return kIOReturnNoMemory;
+                }
+                const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                                          static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+                bounceDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                    kernel_task, opts, static_cast<mach_vm_size_t>(req.bytes), 0xFFFFF000ULL);
+                if (!bounceDesc || bounceDesc->prepare() != kIOReturnSuccess) {
+                    OSSafeReleaseNULL(bounceDesc);
+                    uDesc->complete();
+                    uDesc->release();
+                    return kIOReturnNoMemory;
+                }
+                IOByteCount bLen = 0;
+                dmaPa = static_cast<uint64_t>(bounceDesc->getPhysicalSegment(0, &bLen, kIOMemoryMapperNone));
+                bounceVa = static_cast<uint8_t *>(bounceDesc->getBytesNoCopy());
+                if (!bounceVa || !dmaPa || bLen < req.bytes || (dmaPa + req.bytes) > 0x100000000ULL) {
+                    bounceDesc->complete();
+                    bounceDesc->release();
+                    uDesc->complete();
+                    uDesc->release();
+                    return kIOReturnNoMemory;
+                }
             }
             (void)uDesc->readBytes(0, bounceVa, static_cast<IOByteCount>(req.bytes));
             flush_dcache64(reinterpret_cast<addr64_t>(bounceVa), static_cast<unsigned>(req.bytes), FALSE);
@@ -608,6 +852,9 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         KmdClientBo *slot = allocSlot();
         if (!slot) {
             IOLockUnlock(clientLock);
+            if (poolSlab >= 0) {
+                dmaPoolFree(poolSlab, poolStart, poolPages);
+            }
             if (bounceDesc) {
                 bounceDesc->complete();
                 bounceDesc->release();
@@ -619,6 +866,9 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         slot->inUse = true;
         slot->imported = true;
         slot->bounced = bounced;
+        slot->poolSlab = poolSlab;
+        slot->poolStartPage = poolStart;
+        slot->poolNumPages = poolPages;
         slot->handle = nextHandle++;
         slot->bytes = req.bytes;
         slot->pa = dmaPa;
@@ -1142,6 +1392,7 @@ extern "C" bool kenzo_gpu_kmd_publish(uintptr_t gpuBase,
     gHw.fenceVa = fenceVa;
     gHw.submittedFence = ringState->next_seqno > 0U ? (ringState->next_seqno - 1U) : 0U;
     gHw.retiredFence = pollFenceHardware();
+    initBootDmaPool();
     gHw.published = true;
 
     // Load Apple's IOGPUFamily kext so IOAcceleratorES::gMetaClass exists, then
