@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   build-adt:
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     steps:
       - name: Check out UniXNU tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -51,7 +51,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install device-tree compiler
-        run: brew install dtc
+        run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
 
       - name: Compile Kenzo DTB and generate ADT
         working-directory: UniXNU

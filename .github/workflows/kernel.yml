@@ -2,6 +2,14 @@ name: Kenzo macOS kernel build
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS Apple Silicon runner image
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+        default: macos-15
 
 permissions:
   contents: read
@@ -10,13 +18,31 @@ concurrency:
   group: kenzo-kernel-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 360
     steps:
       - name: Select Xcode
-        run: sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          selected=""
+          for app in /Applications/Xcode_26.6.app /Applications/Xcode_26*.app /Applications/Xcode_16.4.app /Applications/Xcode_16*.app /Applications/Xcode.app; do
+            if [ -d "$app/Contents/Developer" ]; then
+              sudo xcode-select --switch "$app/Contents/Developer"
+              selected="$app"
+              break
+            fi
+          done
+          test -n "$selected"
+          echo "Selected Xcode: $selected"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Check out UniXNU
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
