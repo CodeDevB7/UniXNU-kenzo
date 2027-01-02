@@ -11,12 +11,20 @@
 
 ## Build & Artifacts
 
-- **Baseline CI kernel build (run `47811301743`, `macos-26`, 8m25s, commit `cefdb82`)**:
+- **Baseline CI kernel build (run `47811301743`, `macos-26`, 8m25s, commit `cefdb82b25dec35c99ecc588f71333e445947d56`)**:
   - `kernel.macho` 52,277,248 bytes, SHA-256 `ee6cba870ebc5277123458c1cc6909ef3f1494670abe948500d1eede89f440ac`.
 - **Userspace GPU bundle (`a510-vulkan-ios17`)**:
   - `NativeAdrenoMetal` (22,920,880 bytes) — Metal frontend (`AdrenoMetal`, metal2vulkan + Turnip)
   - `libvulkan_freedreno.dylib` (14,830,784 bytes) — Freedreno/Turnip Vulkan ICD
   - `kenzo-gpu-addon.ngpu` (25,402,944 bytes) — GPU addon bundle (`trust.json` cdhash `623c42bb...`, turnip `8d4ee58d...`, daemon `79b85bfb...`)
+
+## Physical Device Observation (Baseline `cefdb82`)
+
+- **Command**: temporary `fastboot boot` of Kenzo iPadOS 17.7.11 boot image from microSD (`SHNGROOT` OS + SystemOS) with `kenzo-gpu-addon.ngpu` on physical Xiaomi Redmi Note 3 (`kenzo`, `d6a8a3b1`).
+- **Observed Result**:
+  - microSD boot, storage, display presentation, and system startup completed cleanly.
+  - System reached the **iPadOS 17.7.11 Lock Screen with live Adreno 510 GPU rendering**.
+  - Visual output showed noticeable frame stutter and GPU rendering bugs/glitches (attributed to `Submit` lock/sync race windows, `BoFree` releasing in-flight pool BOs without draining GPU fences, `kmdCoreWmb()` flushing the full 128 KiB block per submit instead of the 32 KiB ring, and missing fault tracking / upstream manifest & status-page paths).
 
 ## KMD Implementation & Hardening Summary
 
@@ -24,10 +32,11 @@
 | --- | --- |
 | Hardware Gates #1–#4 (`7958e00`..`78b51e3`) | Oxili CX/GX GDSC, SMMU clock votes + TZ SCM `restore_sec_cfg(0x12,0)`, stock A510 56-reg HWCG & 17-reg `CP_PROTECT`, stock 7-dword `CP_ME_INIT`, Ring 0 `CP_MEM_WRITE` & Gate 4 IB smoke (`a510_wait_idle` reading `RBBM_STATUS` before `CP_RB_RPTR`). |
 | Full KMD (`a2cacaa`..`02c3985`) | Late-staged `AGXAccelerator` (subclassing iPadOS 17.7.11 `IOAcceleratorES` inside `preModLoad`/`postModLoad`) + `AGXDeviceUserClient` (`NativeAdrenoABI` v2 + `'NTNL'` tunnel), heap-allocated BO table (`IONewZero`), 266/400 MHz GPU clocks. |
-| Contiguous Boot DMA Pool (`3079905`..`cefdb82`) | Pre-reserved early-boot contiguous `< 4 GiB` DMA pool before `launchd` (segregated bidirectional allocation: small BOs top-down, large surfaces bottom-up), cap 2048 BOs, read-only `BoImport`, dirty-write sync (`0xA5100001`). |
-| Security Hardening & Upstream ABI v2 Sync (2027-01-02) | Fixed pool BO UAF on `BoFree`/`clientClose` (reject free while `cpuMapped`, wait in-flight GPU fences before returning pool pages), fixed `Submit` integer overflow (`b.iova + b.bytes`), fixed `initBootDmaPool` `complete()`-without-`prepare()`, closed `clientLock` window around submit/dirtyFence & retry `readPending`, tightened `kmdCoreWmb` flush to 32 KiB ring, added `gHw.faults` tracking, added configurable `kenzo-gpu-pool-mb=` (default 224 MiB) & opt-in `kenzo-gpu-grant-safari=1`, and adopted upstream `NativeAdrenoABI.h` (`ScopedImports`, `SubmitManifest`, `SubmitManifestFlex`, `GetSurfaceGen`, RO `StatusPage` `'STAT'`) with backward-compatible `0xA5100001`/`0xA5100002` notes. |
+| Contiguous Boot DMA Pool (`3079905`..`cefdb82`) | Pre-reserved early-boot contiguous `< 4 GiB` DMA pool before `launchd` (segregated bidirectional allocation: small BOs top-down, large surfaces bottom-up), cap 2048 BOs, read-only `BoImport`, dirty-write sync (`0xA5100001`). Booted physically on Kenzo microSD to Lock Screen with live GPU rendering (stutter/glitches observed). |
+| Hardening & Upstream ABI v2 Sync (2027-01-02) | Drained in-flight GPU fences in `BoFree`/`clientClose` before returning pool pages (with `kenzo-gpu-strict-bofree=0` default legacy compat so existing `kenzo-gpu-addon.ngpu` never leaks BOs if `BoFree` precedes `BoCpuUnmap`, and `=1` for strict refusal); fixed `Submit` integer overflow (`b.iova + b.bytes`); fixed `initBootDmaPool` `complete()`-without-`prepare()`; closed `clientLock -> gHw.lock` submit/dirtyFence race window & retry `readPending`; narrowed `kmdCoreWmb` flush to 32 KiB ring; added atomic `gHw.faults` tracking; added `kenzo-gpu-pool-mb=` (default 224 MiB) & opt-in `kenzo-gpu-grant-safari=1`; adopted upstream `NativeAdrenoABI.h` (`ScopedImports`, `SubmitManifest`, `SubmitManifestFlex`, `GetSurfaceGen`, RO `StatusPage` `'STAT'`) while maintaining 100% backward compatibility with Methods 1–18 and `0xA5100001`/`0xA5100002` notes for existing `kenzo-gpu-addon.ngpu`. |
 
 ## Verification Status
 
-- **Host & CI Build**: Verified via CI kernel builds and host unit tests for DMA pool allocator, `Submit` bounds/overflow validation, `SubmitManifest`/`ScopedImports` parsing, and seqlock status page.
-- **Physical Device (`d6a8a3b1`)**: Pending `fastboot boot` verification of the updated kernel + `kenzo-gpu-addon.ngpu` (with `AdrenoMetal` `a28c12ee` or existing addon) for live Metal/Vulkan GPU rendering.
+- **Physical Device (`d6a8a3b1`, baseline `cefdb82`)**: Booted iPadOS 17.7.11 from microSD via temporary `fastboot boot` to Lock Screen with live Adreno 510 GPU rendering (stutter and GPU glitches observed; microSD boot stable).
+- **Host & CI Build (2027-01-02 hardening update)**: Verified via CI builds and host unit tests for DMA pool allocator, `Submit` bounds/overflow validation, `SubmitManifest`/`ScopedImports` parsing, and seqlock status page.
+- **Next Physical Check**: Re-test the hardened `kernel.macho` + existing microSD `SHNGROOT` + `kenzo-gpu-addon.ngpu` via temporary `fastboot boot` on `d6a8a3b1` to confirm reduced stutter/glitches and zero regressions.

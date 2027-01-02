@@ -51,3 +51,22 @@ if "gGicV2" in armcpu_src.read_text():
 else:
     subprocess.run(["git", "apply", str(armcpu_patch)], cwd=armcpu_dir, check=True)
     print(f"Applied {armcpu_patch.name} to {armcpu_src}.")
+
+# 3. Guard XNU-12377-only VNODE_LOOKUP_NOFOLLOW_ANY macro in AppleKeyStoreState headers
+#    so ipados-17.7.11-21H461 (XNU 10063.141.1) builds cleanly.
+aks_guard = (
+    "#include <sys/vnode_if.h>\n"
+    "#ifndef VNODE_LOOKUP_NOFOLLOW_ANY\n"
+    "#define VNODE_LOOKUP_NOFOLLOW_ANY VNODE_LOOKUP_NOFOLLOW\n"
+    "#endif\n"
+)
+for hdr_name in ("NativeKeyStoreKeybagFile.h", "NativeKeyStoreIdentityFile.h"):
+    hdr_path = root / "drivers/AppleKeyStoreState" / hdr_name
+    if not hdr_path.is_file():
+        continue
+    hdr_text = hdr_path.read_text()
+    if "VNODE_LOOKUP_NOFOLLOW_ANY" in hdr_text and "#ifndef VNODE_LOOKUP_NOFOLLOW_ANY" not in hdr_text:
+        if "#include <sys/vnode_if.h>\n" not in hdr_text:
+            raise SystemExit(f"cannot locate <sys/vnode_if.h> include in {hdr_path}")
+        hdr_path.write_text(hdr_text.replace("#include <sys/vnode_if.h>\n", aks_guard, 1))
+        print(f"Added XNU-10063 VNODE_LOOKUP_NOFOLLOW_ANY fallback to {hdr_path}.")

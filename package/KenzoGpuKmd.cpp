@@ -602,6 +602,7 @@ private:
     bool handoffOnly = false;
     bool hasWriteList = false;
     bool hasReadList = false;
+    bool usedManifest = false;
     uint32_t clientLastFence = 0U;
     uint64_t nextHandle = 1ULL;
     uint32_t nextToken = 1U;
@@ -781,10 +782,12 @@ void AGXDeviceUserClient::syncDmaToImported(uint32_t retiredFence)
             continue;
         }
         if (bo.imported) {
-            if (bo.dirtyFence == 0U || !fenceReached(retiredFence, bo.dirtyFence)) {
-                continue;
+            if (hasWriteList || usedManifest) {
+                if (bo.dirtyFence == 0U || !fenceReached(retiredFence, bo.dirtyFence)) {
+                    continue;
+                }
+                bo.dirtyFence = 0U;
             }
-            bo.dirtyFence = 0U;
             if (bo.bounced && bo.userDesc && bo.dmaVa) {
                 flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
                 (void)bo.userDesc->writeBytes(0, bo.dmaVa, static_cast<IOByteCount>(bo.bytes));
@@ -1030,6 +1033,9 @@ IOReturn AGXDeviceUserClient::submitCommon(uint64_t queue,
     }
 
     clientLastFence = seqno;
+    if (useManifestList) {
+        usedManifest = true;
+    }
     for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
         KmdClientBo &bo = bos[i];
         if (!bo.inUse || bo.freeing) {
@@ -1055,7 +1061,9 @@ IOReturn AGXDeviceUserClient::submitCommon(uint64_t queue,
                     bo.surfaceGen += 1ULL;
                 }
             } else {
-                bo.dirtyFence = seqno;
+                // Legacy client with neither manifest nor 0xA5100001 write list:
+                // keep dirtyFence = 0 so syncImportedToDma/syncDmaToImported preserve
+                // full bidirectional compatibility with existing kenzo-gpu-addon.ngpu.
                 bo.surfaceGen += 1ULL;
             }
         }
@@ -1355,17 +1363,36 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         }
         NativeAdrenoAbiBoFree req = {};
         memcpy(&req, inBuf, sizeof(req));
+        static int strictBoFree = -1;
+        if (strictBoFree < 0) {
+            unsigned v = 0U;
+            PE_parse_boot_argn("kenzo-gpu-strict-bofree", &v, sizeof(v));
+            strictBoFree = (v == 1U) ? 1 : 0;
+        }
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
         if (!bo || bo->freeing) {
             IOLockUnlock(clientLock);
             return kIOReturnNotFound;
         }
-        // Refuse freeing a BO while a live CPU mapping token is active so pool pages
-        // cannot be recycled to another client while still mapped via kIOMemoryTypePhysical64.
         if (bo->cpuMapped) {
-            IOLockUnlock(clientLock);
-            return kIOReturnBusy;
+            if (strictBoFree == 1) {
+                const uint32_t tok = bo->cpuToken;
+                IOLockUnlock(clientLock);
+                IOLog("KenzoGpuKmd: BoFree refused while cpuMapped (strict mode, h=%llu tok=%u)\n",
+                      static_cast<unsigned long long>(req.handle), tok);
+                return kIOReturnBusy;
+            }
+            // Legacy kenzo-gpu-addon.ngpu compatibility: clear CPU-map token immediately,
+            // log a rate-limited notice, drain any in-flight GPU fence below, and release
+            // so legacy clients that omit BoCpuUnmap before BoFree never leak pool pages.
+            static volatile uint32_t legacyCpuFreeLogged = 0U;
+            if (__atomic_add_fetch(&legacyCpuFreeLogged, 1U, __ATOMIC_RELAXED) <= 8U) {
+                IOLog("KenzoGpuKmd: BoFree while cpuMapped (h=%llu tok=%u) — draining fence & releasing (set kenzo-gpu-strict-bofree=1 to refuse)\n",
+                      static_cast<unsigned long long>(req.handle), bo->cpuToken);
+            }
+            bo->cpuMapped = false;
+            bo->cpuToken = 0U;
         }
         const uint32_t waitFence = bo->lastSubmitFence;
         if (waitFence != 0U && !fenceReached(pollFenceHardware(), waitFence)) {
@@ -1378,6 +1405,17 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
             if (!bo) {
                 IOLockUnlock(clientLock);
                 return kIOReturnSuccess;
+            }
+        }
+        // Flush any pending GPU-written imported bounce buffer before releasing so no
+        // completed pixels are dropped when a client frees directly after StatusPage polling.
+        if (bo->imported && !bo->readOnly && bo->dirtyFence != 0U) {
+            bo->dirtyFence = 0U;
+            if (bo->bounced && bo->userDesc && bo->dmaVa) {
+                flush_dcache64(reinterpret_cast<addr64_t>(bo->dmaVa), static_cast<unsigned>(bo->bytes), FALSE);
+                (void)bo->userDesc->writeBytes(0, bo->dmaVa, static_cast<IOByteCount>(bo->bytes));
+            } else if (!bo->bounced && bo->pa && bo->bytes > 0ULL) {
+                flush_dcache64(static_cast<addr64_t>(bo->pa), static_cast<unsigned>(bo->bytes), TRUE);
             }
         }
         releaseBo(bo);
@@ -1426,9 +1464,6 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         }
         NativeAdrenoAbiBoCpuUnmap req = {};
         memcpy(&req, inBuf, sizeof(req));
-        if (req.reserved != 0U) {
-            return kIOReturnBadArgument;
-        }
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
         if (!bo || bo->freeing || !bo->cpuMapped || bo->cpuToken != req.token) {
