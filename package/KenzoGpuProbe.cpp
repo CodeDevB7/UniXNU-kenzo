@@ -211,10 +211,24 @@ static bool runGate3BSmoke(uintptr_t gpu, unsigned mode)
     }
     OSData *pm4Data = OSDynamicCast(OSData, chosen->getProperty("a510-pm4-fw"));
     OSData *pfpData = OSDynamicCast(OSData, chosen->getProperty("a510-pfp-fw"));
+    IORegistryEntry *bootPayload = nullptr;
+    if (!pm4Data || !pfpData) {
+        // Upstream payload.adt.boot_files places firmware blobs under /chosen/boot-payload.
+        bootPayload = IORegistryEntry::fromPath("/chosen/boot-payload", gIODTPlane);
+        if (bootPayload) {
+            if (!pm4Data) {
+                pm4Data = OSDynamicCast(OSData, bootPayload->getProperty("a510-pm4-fw"));
+            }
+            if (!pfpData) {
+                pfpData = OSDynamicCast(OSData, bootPayload->getProperty("a510-pfp-fw"));
+            }
+        }
+    }
     const uint32_t pm4Len = pm4Data ? pm4Data->getLength() : 0U;
     const uint32_t pfpLen = pfpData ? pfpData->getLength() : 0U;
     if (!pm4Data || !pfpData || pm4Len < 1024U || pm4Len > 0x6000U || pfpLen < 1024U || pfpLen > 0x5000U) {
         IOLog("KenzoGpuProbe: Gate3B missing /chosen firmware (pm4=%u pfp=%u)\n", pm4Len, pfpLen);
+        OSSafeReleaseNULL(bootPayload);
         chosen->release();
         return false;
     }
@@ -245,6 +259,7 @@ static bool runGate3BSmoke(uintptr_t gpu, unsigned mode)
     if (!dmaDesc || dmaDesc->prepare() != kIOReturnSuccess) {
         IOLog("KenzoGpuProbe: Gate3B DMA alloc/prepare failed\n");
         OSSafeReleaseNULL(dmaDesc);
+        OSSafeReleaseNULL(bootPayload);
         chosen->release();
         return false;
     }
@@ -257,6 +272,7 @@ static bool runGate3BSmoke(uintptr_t gpu, unsigned mode)
               static_cast<unsigned long long>(dmaPa), static_cast<unsigned long long>(segLen));
         dmaDesc->complete();
         dmaDesc->release();
+        OSSafeReleaseNULL(bootPayload);
         chosen->release();
         return false;
     }
@@ -264,6 +280,7 @@ static bool runGate3BSmoke(uintptr_t gpu, unsigned mode)
     memset(dmaVa, 0, kDmaBytes);
     memcpy(dmaVa + kPm4Off, pm4Data->getBytesNoCopy(), pm4Len);
     memcpy(dmaVa + kPfpOff, pfpData->getBytesNoCopy(), pfpLen);
+    OSSafeReleaseNULL(bootPayload);
     chosen->release();
 
     volatile uint32_t *fenceVa = reinterpret_cast<volatile uint32_t *>(dmaVa + kFenceOff);
@@ -621,7 +638,9 @@ extern "C" void kenzo_gpu_probe_run(void)
                                            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
                 IOBufferMemoryDescriptor *ptblDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                     kernel_task, pOpts, static_cast<vm_size_t>(ptblSz), 0xFFF00000ULL);
-                if (ptblDesc && ptblDesc->prepare() == kIOReturnSuccess) {
+                const bool ptblPrepared = (ptblDesc != nullptr && ptblDesc->prepare() == kIOReturnSuccess);
+                bool ptblOwnedByTz = false;
+                if (ptblPrepared) {
                     IOByteCount pLen = 0;
                     const uint64_t pPa = static_cast<uint64_t>(ptblDesc->getPhysicalSegment(0, &pLen, kIOMemoryMapperNone));
                     uint8_t *pVa = static_cast<uint8_t *>(ptblDesc->getBytesNoCopy());
@@ -631,6 +650,7 @@ extern "C" void kenzo_gpu_probe_run(void)
                         uint64_t initR1 = 0, rsc2R1 = 0;
                         // arginfo = 0x23 (3 args: RO_BUF_ADDR=2, VAL=0, VAL=0 -> verified at 0xd07154!)
                         const int64_t initRet = qcomScmCallAuto(0x0C04U, 0x23ULL, pPa, ptblSz, 0ULL, &initR1);
+                        ptblOwnedByTz = (initRet == 0LL);
                         const int64_t rsc2Ret = qcomScmRestoreSecCfg(0x12U, 0U, &rsc2R1);
                         kenzo_gpu_probe_diag[5] = static_cast<uint32_t>(initRet & 0xFFFFU);
                         kenzo_gpu_probe_diag[6] = static_cast<uint32_t>(initR1 & 0xFFFFU);
@@ -648,6 +668,12 @@ extern "C" void kenzo_gpu_probe_run(void)
                             IOLog("KenzoGpuProbe: Gate2 post-PTBL_INIT CB0=0x%x CB2=0x%x\n", cb0Sctlr, cb2Sctlr);
                         }
                     }
+                }
+                if (ptblDesc && !ptblOwnedByTz) {
+                    if (ptblPrepared) {
+                        ptblDesc->complete();
+                    }
+                    ptblDesc->release();
                 }
             }
         } else {

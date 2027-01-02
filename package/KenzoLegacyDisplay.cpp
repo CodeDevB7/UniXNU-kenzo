@@ -36,7 +36,7 @@ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes
 extern "C" void native_legacy_retirement_observed(IOService *);
 // GPU hand-off (boot-arg sheng-fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
 // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
-extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height);
+extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
 // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
 extern "C" {volatile uint32_t native_legacy_surfaces[14];}
@@ -123,6 +123,12 @@ static IOMemoryMap *getCachedSurfaceMap(OSObject *surface,IOMemoryDescriptor *me
     surfaceMapCache[pick]={surface,memory,m,surfaceMapClock};
     m->retain();
     return m;
+}
+static void clearSurfaceMapCache() {
+    for(unsigned i=0;i<4;++i) {
+        OSSafeReleaseNULL(surfaceMapCache[i].map);
+        surfaceMapCache[i]={nullptr,nullptr,nullptr,0};
+    }
 }
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
@@ -289,6 +295,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
     }
+    void releaseDirectResources() {
+        latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;
+        if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+        for(unsigned k=0;k<kDirectSlots;++k) {
+            if(directSlots[k].memory)directSlots[k].memory->complete();
+            OSSafeReleaseNULL(directSlots[k].memory);
+            OSSafeReleaseNULL(directSlots[k].surface);
+            directSlots[k]={nullptr,nullptr,0,0};
+        }
+        if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+        OSSafeReleaseNULL(mdpMap);mdp=nullptr;directOn=false;
+    }
 public:
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
     void gpuComplete(int status) {
@@ -299,13 +317,21 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {
+        stopVsync();
+        releaseDirectResources();
+        if(primary)clearSurfaceMapCache();
+        if(shadow){IOFreeAligned(shadow,static_cast<vm_size_t>(shadowBytes));shadow=nullptr;shadowBytes=0;shadowValid=false;}
+        if(logicalPM){PMstop();logicalPM=false;}
+        primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();
+    }
     void stop(IOService *provider) override {
         stopVsync();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
-        directToBoot();latchRequest=nullptr;pendingSlot=-1;
-        if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
-        directOn=false;
+        directToBoot();
+        releaseDirectResources();
+        if(primary)clearSurfaceMapCache();
+        if(shadow){IOFreeAligned(shadow,static_cast<vm_size_t>(shadowBytes));shadow=nullptr;shadowBytes=0;shadowValid=false;}
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
     }
@@ -637,7 +663,7 @@ public:
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
         directToBoot();
-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
+        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,native_legacy_surface_format(surface))) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);
             shadowValid=false;gpuRequest=request;gpuLength=length;transferred=true;
@@ -662,10 +688,10 @@ public:
         if(!isRotLandscape && !native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
             source->getLength(),sourceStride,width,height)) {
-            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            OSSafeReleaseNULL(source);transferred=true;native_legacy_transfer_observed(kIOReturnBadArgument,request,0);finishTransfer(request);return;
         }
         if(isRotLandscape && (sourceStride<(uint64_t)width*4 || source->getLength()<sourceStride*height)) {
-            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            OSSafeReleaseNULL(source);transferred=true;native_legacy_transfer_observed(kIOReturnBadArgument,request,0);finishTransfer(request);return;
         }
         // The two content scans read every pixel again; they only describe the first frames (the probe keeps 32).
         if(scanBudget) {
@@ -733,7 +759,7 @@ public:
             if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,width,copyHeight)) {
-                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+                OSSafeReleaseNULL(source);transferred=true;native_legacy_transfer_observed(kIOReturnBadArgument,request,0);finishTransfer(request);return;
             }
             stored=length;
         }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 /dts-v1/;
 /include/ "msm8956.dtsi"
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build libShengPlatformPower.a for Kenzo (iPadOS 17.7.11 21H461 ApplePMGRNub).
 
 Uses the exact prelink ApplePMGR addresses verified directly in Kenzo's prelinked

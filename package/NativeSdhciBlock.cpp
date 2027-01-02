@@ -60,14 +60,20 @@ int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_
 int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
 
 // Persistent Data backing store exports for NativeRamBlock (SDCC2 microSD ONLY, gated by data-persist=1|2).
+struct NativeUfsStoreRun {
+    uint64_t rel;
+    uint32_t blocks;
+    void *dst;
+};
 unsigned native_ufs_store_mode(void);
 int native_ufs_store_open(uint64_t required4k, uint64_t *firstLbaOut, const char **reasonOut);
 int native_ufs_store_read(uint64_t rel4k, uint32_t count4k, void *dst);
+int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count);
 int native_ufs_store_write(uint64_t rel4k, uint32_t count4k, const void *src);
 int native_ufs_store_write_cached(uint64_t rel4k, uint32_t count4k, const void *src);
 int native_ufs_store_sync(void);
 unsigned native_ufs_store_gpt_check(void);
-bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
+__attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
 }
 
 namespace {
@@ -248,6 +254,7 @@ public:
     bool authenticatesVolume(const char *uuid, uint8_t *manifestDigest) const;
     bool readBlocksToDescriptor(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count, uint64_t *actualOut);
     bool storeRead4k(uint64_t baseLba, uint64_t rel4k, uint32_t count4k, void *dst);
+    bool storeRead4kRuns(uint64_t baseLba, const NativeUfsStoreRun *runs, uint32_t count);
     bool storeWrite4k(uint64_t baseLba, uint64_t rel4k, uint32_t count4k, const void *src);
     bool storeSync();
     bool storeCheckLba(uint64_t lba);
@@ -334,7 +341,8 @@ private:
     bool waitCardReadyLocked(uint32_t milliseconds);
     bool sendCommand(uint32_t commandIndex, uint32_t argument, uint16_t flags, uint32_t *respOut);
     bool reinitCardFallback(bool isSdCard);
-    void initAdma2Locked();
+    void initAdma2Locked(bool allowHighSpeed);
+    bool storeRead4kLocked(uint64_t baseLba, uint64_t rel4k, uint32_t count4k, void *dst);
     bool readAdma2Locked(uint64_t lba, uint32_t count);
     bool writeAdma2Locked(uint64_t lba, uint32_t count);
     bool writeSingleSectorLocked(uint64_t lba, const uint8_t *src512);
@@ -1032,7 +1040,7 @@ bool NativeSdhciBlock::readAdma2Locked(uint64_t lba, uint32_t count)
     return true;
 }
 
-void NativeSdhciBlock::initAdma2Locked()
+void NativeSdhciBlock::initAdma2Locked(bool allowHighSpeed)
 {
     uint8_t pioRef[kBlockBytes] = {};
     if (!readSingleSectorLocked(0, pioRef)) {
@@ -1069,6 +1077,12 @@ void NativeSdhciBlock::initAdma2Locked()
         bufSeg < kAdmaMaxBytes || tblSeg < 64U ||
         admaBufPhys + kAdmaMaxBytes > 0x100000000ULL ||
         admaTablePhys + 64U > 0x100000000ULL) {
+        admaTableDesc->complete();
+        admaTableDesc->release();
+        admaTableDesc = nullptr;
+        admaBufDesc->complete();
+        admaBufDesc->release();
+        admaBufDesc = nullptr;
         admaBufVirt = nullptr;
         admaTableVirt = nullptr;
         return;
@@ -1080,7 +1094,8 @@ void NativeSdhciBlock::initAdma2Locked()
         IOLog("NativeSdhciBlock: ADMA2 DMA verified OK (64 KiB bounce @ 0x%llx)\n", admaBufPhys);
 
         // Self-verifying SDCC2 microSD clock boost: GPLL0 (800 MHz) / 16 = 50 MHz RCG
-        // Try 25 MHz DS (SDHCI div=1) first, then 50 MHz HS (div=0 + HC1 HS bit); rollback cleanly on any mismatch.
+        // Try 25 MHz DS (SDHCI div=1) first, then 50 MHz HS (div=0 + HC1 HS bit) only when
+        // UEFI pre-initialized the card in HS mode (never switch to 50 MHz after fallback init without CMD6).
         if (isSdCardDevice) {
             IODeviceMemory *gccMem = IODeviceMemory::withRange(0x01843000ULL, 0x1000ULL);
             IOMemoryMap *gccMap = gccMem ? gccMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -1105,19 +1120,23 @@ void NativeSdhciBlock::initAdma2Locked()
                 if (readAdma2Locked(0, 1) && memcmp(pioRef, admaBufVirt, kBlockBytes) == 0) {
                     native_sdhci_adma_active = 2U; // 25 MHz verified!
                     IOLog("NativeSdhciBlock: SDCC2 boosted to 25.0 MHz ADMA2 OK\n");
-                    // Also try 50.0 MHz High-Speed (div=0 + HC1 BIT2) and verify LBA 0 byte-for-byte
-                    write8(kHostControl1, static_cast<uint8_t>(read8(kHostControl1) | 0x04U));
-                    setClockDivider(0x0000U); // 50.0 MHz
-                    IODelay(200);
-                    memset(admaBufVirt, 0x3C, kBlockBytes);
-                    if (readAdma2Locked(0, 1) && memcmp(pioRef, admaBufVirt, kBlockBytes) == 0) {
-                        native_sdhci_adma_active = 5U; // 50 MHz HS verified!
-                        IOLog("NativeSdhciBlock: SDCC2 boosted to 50.0 MHz HS ADMA2 OK\n");
-                    } else {
-                        write8(kHostControl1, static_cast<uint8_t>(read8(kHostControl1) & ~0x04U));
-                        setClockDivider(0x0001U); // stay at verified 25.0 MHz
+                    if (allowHighSpeed) {
+                        // Try 50.0 MHz High-Speed (div=0 + HC1 BIT2) and verify LBA 0 byte-for-byte
+                        write8(kHostControl1, static_cast<uint8_t>(read8(kHostControl1) | 0x04U));
+                        setClockDivider(0x0000U); // 50.0 MHz
                         IODelay(200);
-                        IOLog("NativeSdhciBlock: 50 MHz self-test failed, staying on verified 25.0 MHz\n");
+                        memset(admaBufVirt, 0x3C, kBlockBytes);
+                        if (readAdma2Locked(0, 1) && memcmp(pioRef, admaBufVirt, kBlockBytes) == 0) {
+                            native_sdhci_adma_active = 5U; // 50 MHz HS verified!
+                            IOLog("NativeSdhciBlock: SDCC2 boosted to 50.0 MHz HS ADMA2 OK\n");
+                        } else {
+                            write8(kHostControl1, static_cast<uint8_t>(read8(kHostControl1) & ~0x04U));
+                            setClockDivider(0x0001U); // stay at verified 25.0 MHz
+                            IODelay(200);
+                            IOLog("NativeSdhciBlock: 50 MHz self-test failed, staying on verified 25.0 MHz\n");
+                        }
+                    } else {
+                        IOLog("NativeSdhciBlock: fallback init active, staying on verified 25.0 MHz DS\n");
                     }
                 } else {
                     // Roll back cleanly to original 9.6 MHz XO clock
@@ -1138,6 +1157,14 @@ void NativeSdhciBlock::initAdma2Locked()
     } else {
         useAdma2 = false;
         native_sdhci_adma_active = 0U;
+        admaTableDesc->complete();
+        admaTableDesc->release();
+        admaTableDesc = nullptr;
+        admaBufDesc->complete();
+        admaBufDesc->release();
+        admaBufDesc = nullptr;
+        admaBufVirt = nullptr;
+        admaTableVirt = nullptr;
         IOLog("NativeSdhciBlock: ADMA2 self-test mismatch/error, staying on PIO\n");
     }
 }
@@ -1313,6 +1340,10 @@ bool NativeSdhciBlock::readRootLayoutAt(uint64_t baseLba, uint64_t maxBlocks,
         }
         spec.firstLba = baseLba + firstSector;
         spec.blocks = blocks;
+        const uint64_t windowEnd = spec.firstLba + spec.blocks;
+        if (windowEnd > shngImageEndLba) {
+            shngImageEndLba = windowEnd;
+        }
 
         if (strcmp(spec.name, "OS") == 0 && !foundOs) {
             partitionFirstLba = spec.firstLba;
@@ -1382,8 +1413,10 @@ bool NativeSdhciBlock::start(IOService *provider)
 
     // Fast path: uefi-kenzo (4c06de6+) leaves SDCC1 & SDCC2 powered and in TRAN 9.6 MHz DS.
     intClearDelayUs = 2U;
+    bool usedFallbackInit = false;
     bool mediaReadable = readSingleSectorLocked(0, sectorBuf);
     if (!mediaReadable) {
+        usedFallbackInit = true;
         mediaReadable = reinitCardFallback(isSdCard) && readSingleSectorLocked(0, sectorBuf);
     }
     if (!mediaReadable) {
@@ -1413,7 +1446,7 @@ bool NativeSdhciBlock::start(IOService *provider)
         }
     }
 
-    initAdma2Locked();
+    initAdma2Locked(!usedFallbackInit);
     online = true;
     native_sdhci_ready = 1;
     native_sdhci_sectors = capacity;
@@ -1473,14 +1506,29 @@ IOReturn NativeSdhciBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
     return kIOReturnSuccess;
 }
 
+// --- Persistent microSD (SDCC2 ONLY) backing store for NativeRamBlock ---
+NativeSdhciBlock *gKenzoSdStoreCtrl = nullptr;
+static uint64_t gKenzoStoreBaseLba = 0;
+static uint64_t gKenzoStoreWindow4k = 0;
+
 void NativeSdhciBlock::stop(IOService *provider)
 {
+    if (gKenzoSdStoreCtrl == this) {
+        gKenzoSdStoreCtrl = nullptr;
+        gKenzoStoreBaseLba = 0;
+        gKenzoStoreWindow4k = 0;
+    }
     online = false;
     IOBlockStorageDevice::stop(provider);
 }
 
 void NativeSdhciBlock::free()
 {
+    if (gKenzoSdStoreCtrl == this) {
+        gKenzoSdStoreCtrl = nullptr;
+        gKenzoStoreBaseLba = 0;
+        gKenzoStoreWindow4k = 0;
+    }
     if (!isWindowChild) {
         if (admaTableDesc) {
             admaTableDesc->complete();
@@ -1513,11 +1561,6 @@ void NativeSdhciBlock::free()
     parentController = nullptr;
     IOBlockStorageDevice::free();
 }
-
-// --- Persistent microSD (SDCC2 ONLY) backing store for NativeRamBlock ---
-NativeSdhciBlock *gKenzoSdStoreCtrl = nullptr;
-static uint64_t gKenzoStoreBaseLba = 0;
-static uint64_t gKenzoStoreWindow4k = 0;
 
 bool NativeSdhciBlock::waitCardReadyLocked(uint32_t milliseconds)
 {
@@ -1701,16 +1744,11 @@ bool NativeSdhciBlock::storeCheckLba(uint64_t lba)
     return ok;
 }
 
-bool NativeSdhciBlock::storeRead4k(uint64_t baseLba, uint64_t rel4k, uint32_t count4k, void *dst)
+bool NativeSdhciBlock::storeRead4kLocked(uint64_t baseLba, uint64_t rel4k, uint32_t count4k, void *dst)
 {
-    if (!gate || !online || !isSdCardDevice || !dst || count4k == 0) {
-        return false;
-    }
     uint8_t *out = static_cast<uint8_t *>(dst);
     uint64_t lba = baseLba + rel4k * 8ULL;
     uint32_t remSectors = count4k * 8U;
-    IOLockLock(gate);
-    bool ok = true;
     while (remSectors > 0) {
         const uint32_t chunk = remSectors > kMaxMultiSectors ? kMaxMultiSectors : remSectors;
         if (useAdma2 && readAdma2Locked(lba, chunk)) {
@@ -1722,16 +1760,39 @@ bool NativeSdhciBlock::storeRead4k(uint64_t baseLba, uint64_t rel4k, uint32_t co
         }
         for (uint32_t s = 0; s < chunk; ++s) {
             if (!readSingleSectorLocked(lba + s, out + static_cast<size_t>(s) * kBlockBytes)) {
-                ok = false;
-                break;
+                return false;
             }
-        }
-        if (!ok) {
-            break;
         }
         out += static_cast<size_t>(chunk) * kBlockBytes;
         lba += chunk;
         remSectors -= chunk;
+    }
+    return true;
+}
+
+bool NativeSdhciBlock::storeRead4k(uint64_t baseLba, uint64_t rel4k, uint32_t count4k, void *dst)
+{
+    if (!gate || !online || !isSdCardDevice || !dst || count4k == 0 || count4k > 0x1FFFFFFFU) {
+        return false;
+    }
+    IOLockLock(gate);
+    const bool ok = storeRead4kLocked(baseLba, rel4k, count4k, dst);
+    IOLockUnlock(gate);
+    return ok;
+}
+
+bool NativeSdhciBlock::storeRead4kRuns(uint64_t baseLba, const NativeUfsStoreRun *runs, uint32_t count)
+{
+    if (!gate || !online || !isSdCardDevice || !runs || count == 0) {
+        return false;
+    }
+    IOLockLock(gate);
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!storeRead4kLocked(baseLba, runs[i].rel, runs[i].blocks, runs[i].dst)) {
+            ok = false;
+            break;
+        }
     }
     IOLockUnlock(gate);
     return ok;
@@ -1830,10 +1891,26 @@ int native_ufs_store_open(uint64_t required4k, uint64_t *firstLbaOut, const char
 int native_ufs_store_read(uint64_t rel4k, uint32_t count4k, void *dst)
 {
     NativeSdhciBlock *ctrl = gKenzoSdStoreCtrl;
-    if (!ctrl || !gKenzoStoreWindow4k || rel4k >= gKenzoStoreWindow4k || count4k > gKenzoStoreWindow4k - rel4k) {
+    if (!ctrl || !gKenzoStoreWindow4k || count4k == 0 || rel4k >= gKenzoStoreWindow4k ||
+        count4k > gKenzoStoreWindow4k - rel4k) {
         return 0;
     }
     return ctrl->storeRead4k(gKenzoStoreBaseLba, rel4k, count4k, dst) ? 1 : 0;
+}
+
+int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count)
+{
+    NativeSdhciBlock *ctrl = gKenzoSdStoreCtrl;
+    if (!ctrl || !gKenzoStoreWindow4k || !runs || count == 0 || count > 64U) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!runs[i].dst || runs[i].blocks == 0 || runs[i].blocks > 0x1FFFFFFFU ||
+            runs[i].rel >= gKenzoStoreWindow4k || runs[i].blocks > gKenzoStoreWindow4k - runs[i].rel) {
+            return 0;
+        }
+    }
+    return ctrl->storeRead4kRuns(gKenzoStoreBaseLba, runs, count) ? 1 : 0;
 }
 
 int native_ufs_store_write(uint64_t rel4k, uint32_t count4k, const void *src)

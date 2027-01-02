@@ -206,16 +206,21 @@ void native_legacy_copy_timing_observed(uint64_t, uint64_t) {}
 void native_legacy_retirement_observed(IOService *) {}
 
 // CPU copy / portrait scaler to GOP framebuffer (no Adreno GPU hardware composition yet on MSM8956).
-bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t)
+bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t)
 {
     return false;
 }
+
+void native_legacy_gpu_bind(void *, IOService *) {}
+
+__attribute__((visibility("hidden"))) void native_legacy_gpu_delivered(void *) {}
 
 void native_legacy_gpu_fallback_observed(int) {}
 
 void native_legacy_vsync_observed(unsigned, unsigned) {}
 
-// Optional Adreno/DPU/GPU-trace/boot-progress weak_import stubs (keep CPU GOP scanout path cleanly linked).
+// Optional Adreno/DPU/GPU-trace/boot-progress/ArmCpu/AKS weak_import fallbacks
+// (static Mach-O XNU linking resolves weak_import symbols against archive definitions).
 volatile unsigned boot_progress_panel_top = 0;
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
@@ -236,6 +241,18 @@ uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 volatile uint32_t native_ufs_dpu_state = 0;
 int native_gpu_trace_enabled(void) { return 0; }
 void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+
+__attribute__((weak)) void (*arm64_platform_sleep_hook)(boolean_t) = nullptr;
+__attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook)(void *, boolean_t, boolean_t (*)(void)) = nullptr;
+__attribute__((weak)) void (*arm64_platform_idle_resume_hook)(void *) = nullptr;
+__attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;
+__attribute__((weak)) volatile uint32_t native_external_display_active = 0;
+__attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;
+__attribute__((weak)) bool sheng_sched_has_active_gpu_render(void) { return false; }
+
+__attribute__((weak)) int native_aks_per_user_not_found(void) { return -1; }
+__attribute__((weak)) int native_aks_soft_screen_lock(void) { return -1; }
+__attribute__((weak)) void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 
 // --- AppleKeyStoreState (NativeKeyStoreEvents) board callbacks ---
 bool native_aks_state_enabled(void) { return true; }

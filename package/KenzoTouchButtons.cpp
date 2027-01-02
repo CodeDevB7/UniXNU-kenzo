@@ -61,14 +61,24 @@ static volatile uint32_t gHomePulsePending = 0;
 
 void native_touch_set_sink(void (*sink)(void *), void *ctx)
 {
-    gTouchSinkCtx = ctx;
-    __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);
+    if (sink) {
+        __atomic_store_n(&gTouchSinkCtx, ctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gTouchSink, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gTouchSinkCtx, nullptr, __ATOMIC_RELAXED);
+    }
 }
 
 void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *ctx)
 {
-    gButtonSinkCtx = ctx;
-    __atomic_store_n(&gButtonSink, sink, __ATOMIC_RELEASE);
+    if (sink) {
+        __atomic_store_n(&gButtonSinkCtx, ctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&gButtonSink, sink, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gButtonSink, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gButtonSinkCtx, nullptr, __ATOMIC_RELAXED);
+    }
 }
 
 void native_hid_input_observed(unsigned event, int status)
@@ -577,8 +587,9 @@ void KenzoInputController::publishTouches()
     }
 
     void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE);
-    if (sink) {
-        sink(gTouchSinkCtx);
+    void *ctx = __atomic_load_n(&gTouchSinkCtx, __ATOMIC_RELAXED);
+    if (sink && ctx) {
+        sink(ctx);
     }
 }
 
@@ -657,8 +668,9 @@ void KenzoInputController::pollButtons()
             __atomic_store_n(&gHomePulsePending, 1U, __ATOMIC_RELEASE);
         }
         void (*sink)(void *, uint32_t) = __atomic_load_n(&gButtonSink, __ATOMIC_ACQUIRE);
-        if (sink) {
-            sink(gButtonSinkCtx, mask);
+        void *ctx = __atomic_load_n(&gButtonSinkCtx, __ATOMIC_RELAXED);
+        if (sink && ctx) {
+            sink(ctx, mask);
         }
     }
 }
@@ -732,10 +744,20 @@ void KenzoInputController::stop(IOService *provider)
 
 void KenzoInputController::free()
 {
+    if (pollTimer) {
+        pollTimer->cancelTimeout();
+        if (workLoop) {
+            workLoop->removeEventSource(pollTimer);
+        }
+        OSSafeReleaseNULL(pollTimer);
+    }
+    OSSafeReleaseNULL(workLoop);
     ponCh.release();
     OSSafeReleaseNULL(qupMap);
     OSSafeReleaseNULL(gccMap);
     OSSafeReleaseNULL(tlmmMap);
+    tlmm = 0;
+    qup = 0;
     IOService::free();
 }
 

@@ -1,2 +1,4 @@
 # Required firmware inputs: relative path | source | SHA-256 | consumer
-# Fill each entry from this board's firmware package.
+# Extracted from stock Xiaomi Redmi Note 3 (kenzo) firmware partition (not redistributed in repo).
+firmware/a530_pm4.fw | stock kenzo firmware / linux-firmware qcom/a530_pm4.fw (header-stripped) | REQUIRED_EXTRACT_FROM_DEVICE | KenzoGpuProbe (/chosen/a510-pm4-fw or /chosen/boot-payload/a510-pm4-fw)
+firmware/a530_pfp.fw | stock kenzo firmware / linux-firmware qcom/a530_pfp.fw (header-stripped) | REQUIRED_EXTRACT_FROM_DEVICE | KenzoGpuProbe (/chosen/a510-pfp-fw or /chosen/boot-payload/a510-pfp-fw)

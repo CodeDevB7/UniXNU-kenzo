@@ -8,10 +8,14 @@
 //     (late-initialized after com.apple.iokit.IOGPUFamily loads).
 //   - Publishes MetalPluginName="NativeAdrenoMetal", MetalPluginClassName="NativeAdrenoMetalDevice"
 //     and grants sandboxed processes NativeSandboxGrant=true on open type 0x4147 ('AG').
-//   - Serves all 18 NativeAdrenoABI v2 methods both directly (selectors 1..18) and
-//     via the sandbox-safe 'NTNL' (0x4E544E4C) tunnel on any admitted selector.
+//   - Serves all NativeAdrenoABI v2 methods (selectors 1..21) both directly and via the
+//     sandbox-safe 'NTNL' (0x4E544E4C) tunnel, including ScopedImports, SubmitManifest (19),
+//     GetSurfaceGen (20), SubmitManifestFlex (21), RO shared StatusPage ('STAT'), and
+//     backward-compatible dirty-write/read notes (0xA5100001 / 0xA5100002).
 //   - Physical DMA (< 4 GiB, covering 100% of Kenzo's 2 GiB RAM):
-//       * BoAlloc: physically contiguous < 4 GiB IOBufferMemoryDescriptor.
+//       * Early-boot pre-reserved contiguous DMA pool (default 224 MiB, tunable via
+//         kenzo-gpu-pool-mb=<MiB>) with segregated bidirectional slab allocation.
+//       * BoFree / clientClose fence-drain & cpuMapped guard to prevent pool/DMA UAF.
 //       * BoImport: zero-copy when user pages are contiguous < 4 GiB, or automatic
 //         contiguous DMA bounce buffer synced on Submit / WaitFence for scattered IOSurfaces.
 //   - Submits client IBs to live Adreno 510 Ring 0 via physical-silicon-verified
@@ -77,16 +81,26 @@ constexpr uint64_t kMaxBoBytes    = 64ULL * 1024ULL * 1024ULL; // 64 MiB max per
 constexpr uint32_t kMaxClientBos  = 2048U;
 constexpr uint32_t kMaxQueues     = 16U;
 constexpr uint32_t kNoteDirtyWriteKind = 0xA5100001U;
+constexpr uint32_t kNoteDirtyReadKind  = 0xA5100002U;
+constexpr uint64_t kBoDrainTimeoutUs   = 500000ULL; // 500 ms drain before freeing in-flight BOs
+
+// RBBM_INT_0_STATUS error bits (excluding GPU_IDLE bit 0 and CP_CACHE_FLUSH_TS bit 20).
+constexpr uint32_t kRbbmFaultMask =
+    (1U << 1)  | // RBBM_AHB_ERROR
+    (1U << 4)  | // RBBM_ATB_BUS_OVERFLOW
+    (1U << 6)  | // CP_HW_ERROR
+    (1U << 15) | // CP_AHB_ERROR
+    (1U << 22) | // UCHE_OOB_ACCESS
+    (1U << 23);  // UCHE_TRAP_INTR
 
 // Pre-reserved early-boot contiguous physical GPU DMA pool (< 4 GiB).
 // iPadOS fragments all 2 GiB of RAM shortly after launchd starts, causing
 // vm_page_find_contiguous(1024) (4 MiB) to scan 300k+ pages and fail.
-// Reserving up to 224 MiB (7 x 32 MiB slabs) BEFORE launchd gives instant
-// contiguous DMA for 20+ simultaneous 1080p IOSurfaces & QuartzCore textures,
-// while bidirectional allocation segregates small BOs (top-down) from large
-// 4-16 MiB surfaces (bottom-up) to prevent fragmentation.
+// Default 224 MiB (7 x 32 MiB slabs) preserves headroom within Kenzo's 1,312 MiB
+// owned_memory_size while remaining tunable via boot-arg kenzo-gpu-pool-mb=<0|64..320>.
 constexpr uint32_t kDmaPoolMaxSlabs     = 10U;
-constexpr uint32_t kDmaPoolTargetMb     = 224U;
+constexpr uint32_t kDmaPoolDefaultMb    = 224U;
+constexpr uint32_t kDmaPoolMaxMb        = 320U;
 constexpr uint32_t kDmaPoolSlabPagesMax = 8192U; // 32 MiB = 8192 x 4 KiB pages
 constexpr uint32_t kDmaPoolBitmapBytes  = kDmaPoolSlabPagesMax / 8U; // 1024 B per slab
 
@@ -108,11 +122,14 @@ struct GpuHwGlobal {
     uint32_t ringRegionBytes = 0;
     A510Ring ring = {};
     volatile uint32_t *fenceVa = nullptr;
+    IOBufferMemoryDescriptor *statusDesc = nullptr;
+    NativeAdrenoSharedStatus *statusVa = nullptr;
     IOService *accel = nullptr;
-    uint32_t submittedFence = 0;
-    uint32_t retiredFence = 0;
-    uint64_t faults = 0;
-    uint64_t suspends = 0;
+    volatile uint32_t submittedFence = 0;
+    volatile uint32_t retiredFence = 0;
+    volatile uint64_t faults = 0;
+    volatile uint64_t suspends = 0;
+    volatile uint32_t poolPressure = 0;
     IOLock *poolLock = nullptr;
     uint32_t poolSlabCount = 0;
     GpuDmaSlab poolSlabs[kDmaPoolMaxSlabs] = {};
@@ -120,29 +137,105 @@ struct GpuHwGlobal {
 
 GpuHwGlobal gHw;
 
+static inline bool fenceReached(uint32_t cur, uint32_t target)
+{
+    return static_cast<int32_t>(cur - target) >= 0;
+}
+
+static void publishSharedStatus()
+{
+    NativeAdrenoSharedStatus *st = gHw.statusVa;
+    if (!st) {
+        return;
+    }
+    const uint32_t submitted = __atomic_load_n(&gHw.submittedFence, __ATOMIC_ACQUIRE);
+    const uint32_t retired = __atomic_load_n(&gHw.retiredFence, __ATOMIC_ACQUIRE);
+    const uint32_t faultEpoch = static_cast<uint32_t>(__atomic_load_n(&gHw.faults, __ATOMIC_ACQUIRE));
+    const uint32_t suspends = static_cast<uint32_t>(__atomic_load_n(&gHw.suspends, __ATOMIC_ACQUIRE));
+
+    const uint32_t seq0 = __atomic_load_n(&st->seq, __ATOMIC_RELAXED);
+    const uint32_t oddSeq = (seq0 + 1U) | 1U;
+    __atomic_store_n(&st->seq, oddSeq, __ATOMIC_RELEASE);
+    __asm__ volatile("dmb ishst" ::: "memory");
+    st->magic = NativeAdrenoStatusPageMagic;
+    st->version = NativeAdrenoStatusPageVer;
+    st->flags = 0U;
+    st->submitted = submitted;
+    st->global_retired = retired;
+    st->ring_retired[0] = retired;
+    st->ring_retired[1] = 0U;
+    st->fault_epoch = faultEpoch;
+    st->suspends = suspends;
+    st->recovery_epoch = 0U;
+    __asm__ volatile("dmb ishst" ::: "memory");
+    __atomic_store_n(&st->seq, oddSeq + 1U, __ATOMIC_RELEASE);
+}
+
+static void initSharedStatusPage()
+{
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                              static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, 4096U, 0xFFFFF000ULL);
+    if (!desc) {
+        return;
+    }
+    if (desc->prepare() != kIOReturnSuccess) {
+        desc->release();
+        return;
+    }
+    auto *va = static_cast<NativeAdrenoSharedStatus *>(desc->getBytesNoCopy());
+    if (!va) {
+        desc->complete();
+        desc->release();
+        return;
+    }
+    memset(va, 0, 4096U);
+    va->magic = NativeAdrenoStatusPageMagic;
+    va->version = NativeAdrenoStatusPageVer;
+    gHw.statusDesc = desc;
+    gHw.statusVa = va;
+    publishSharedStatus();
+}
+
 static void initBootDmaPool()
 {
     gHw.poolLock = IOLockAlloc();
     if (!gHw.poolLock) {
         return;
     }
+    unsigned targetMb = kDmaPoolDefaultMb;
+    if (PE_parse_boot_argn("kenzo-gpu-pool-mb", &targetMb, sizeof(targetMb))) {
+        if (targetMb > kDmaPoolMaxMb) {
+            targetMb = kDmaPoolMaxMb;
+        }
+        if (targetMb > 0U && targetMb < 64U) {
+            targetMb = 64U;
+        }
+    }
+    if (targetMb == 0U) {
+        IOLog("KenzoGpuKmd: boot DMA pool disabled (kenzo-gpu-pool-mb=0)\n");
+        return;
+    }
+
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
                               static_cast<IOOptionBits>(kIOMemoryMapperNone) |
                               static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-    // Reserve up to 224 MiB across 32 MiB slabs (falling back to 24/16/8 MiB if tight).
+    // Reserve up to targetMb across 32 MiB slabs (falling back to 24/16/8 MiB if tight).
     static const uint32_t kTryMb[4] = { 32U, 24U, 16U, 8U };
     uint32_t totalMb = 0U;
-    for (uint32_t s = 0U; s < kDmaPoolMaxSlabs && totalMb < kDmaPoolTargetMb; ++s) {
+    for (uint32_t s = 0U; s < kDmaPoolMaxSlabs && totalMb < targetMb; ++s) {
         IOBufferMemoryDescriptor *desc = nullptr;
         uint32_t gotBytes = 0U;
         for (uint32_t t = 0U; t < 4U; ++t) {
             const uint32_t wantBytes = kTryMb[t] * 1024U * 1024U;
-            if ((totalMb + kTryMb[t]) > kDmaPoolTargetMb) {
+            if ((totalMb + kTryMb[t]) > targetMb) {
                 continue;
             }
             desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                 kernel_task, opts, static_cast<mach_vm_size_t>(wantBytes), 0xFFFFF000ULL);
-            if (desc && desc->prepare() == kIOReturnSuccess) {
+            const bool prepared = (desc != nullptr && desc->prepare() == kIOReturnSuccess);
+            if (prepared) {
                 IOByteCount segLen = 0;
                 const uint64_t pa = static_cast<uint64_t>(desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
                 uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
@@ -159,7 +252,9 @@ static void initBootDmaPool()
                 }
             }
             if (desc) {
-                desc->complete();
+                if (prepared) {
+                    desc->complete();
+                }
                 desc->release();
                 desc = nullptr;
             }
@@ -169,8 +264,29 @@ static void initBootDmaPool()
         }
         totalMb += (gotBytes >> 20);
     }
-    IOLog("KenzoGpuKmd: pre-reserved %u MiB contiguous GPU DMA pool (%u slabs)\n",
-          totalMb, gHw.poolSlabCount);
+    IOLog("KenzoGpuKmd: pre-reserved %u MiB contiguous GPU DMA pool (%u slabs, target=%u MiB)\n",
+          totalMb, gHw.poolSlabCount, targetMb);
+}
+
+static void releaseBootDmaPool()
+{
+    if (!gHw.poolLock) {
+        return;
+    }
+    IOLockLock(gHw.poolLock);
+    for (uint32_t s = 0U; s < gHw.poolSlabCount; ++s) {
+        if (gHw.poolSlabs[s].desc) {
+            gHw.poolSlabs[s].desc->complete();
+            gHw.poolSlabs[s].desc->release();
+            gHw.poolSlabs[s].desc = nullptr;
+        }
+        gHw.poolSlabs[s].va = nullptr;
+        gHw.poolSlabs[s].pa = 0ULL;
+        gHw.poolSlabs[s].totalPages = 0U;
+        gHw.poolSlabs[s].usedPages = 0U;
+    }
+    gHw.poolSlabCount = 0U;
+    IOLockUnlock(gHw.poolLock);
 }
 
 static inline bool poolPageUsed(const GpuDmaSlab &slab, uint32_t p)
@@ -227,6 +343,7 @@ static bool dmaPoolAlloc(uint64_t bytes,
                     *outPa = slab.pa + (static_cast<uint64_t>(start) << 12);
                     *outVa = slab.va + (static_cast<size_t>(start) << 12);
                     IOLockUnlock(gHw.poolLock);
+                    __atomic_store_n(&gHw.poolPressure, 0U, __ATOMIC_RELEASE);
                     return true;
                 }
                 const uint32_t next = start + run + 1U;
@@ -258,6 +375,7 @@ static bool dmaPoolAlloc(uint64_t bytes,
                         *outPa = slab.pa + (static_cast<uint64_t>(ustart) << 12);
                         *outVa = slab.va + (static_cast<size_t>(ustart) << 12);
                         IOLockUnlock(gHw.poolLock);
+                        __atomic_store_n(&gHw.poolPressure, 0U, __ATOMIC_RELEASE);
                         return true;
                     }
                     const int32_t next = start + static_cast<int32_t>(badIdx) - static_cast<int32_t>(numPages);
@@ -271,6 +389,7 @@ static bool dmaPoolAlloc(uint64_t bytes,
         }
     }
     IOLockUnlock(gHw.poolLock);
+    __atomic_store_n(&gHw.poolPressure, 1U, __ATOMIC_RELEASE);
     return false;
 }
 
@@ -290,6 +409,7 @@ static void dmaPoolFree(int32_t slabIdx, uint32_t startPage, uint32_t numPages)
         }
     }
     IOLockUnlock(gHw.poolLock);
+    __atomic_store_n(&gHw.poolPressure, 0U, __ATOMIC_RELEASE);
 }
 
 static inline uint32_t hwRd32(uintptr_t base, uint32_t dwordOff)
@@ -316,8 +436,13 @@ static void kmdCoreWrite32(void *vctx, uint32_t dwordOff, uint32_t val)
 static void kmdCoreWmb(void *vctx)
 {
     auto *hw = static_cast<GpuHwGlobal *>(vctx);
-    if (hw->ringVa && hw->ringRegionBytes) {
-        flush_dcache64(reinterpret_cast<addr64_t>(hw->ringVa), hw->ringRegionBytes, FALSE);
+    if (hw->ringVa) {
+        // Flush only the 32 KiB Ring 0 buffer rather than the entire 128 KiB DMA block
+        // (avoids redundant cache maintenance over read-only FW and the fence page).
+        const uint32_t flushBytes = (hw->ringRegionBytes > A510_RING_BYTES) ? A510_RING_BYTES : hw->ringRegionBytes;
+        if (flushBytes > 0U) {
+            flush_dcache64(reinterpret_cast<addr64_t>(hw->ringVa), flushBytes, FALSE);
+        }
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -346,23 +471,80 @@ static uint32_t pollFenceHardware()
     if (!gHw.fenceVa) {
         return 0U;
     }
-    flush_dcache64(reinterpret_cast<addr64_t>(const_cast<uint32_t *>(gHw.fenceVa)), 0x1000U, FALSE);
+    flush_dcache64(reinterpret_cast<addr64_t>(const_cast<uint32_t *>(gHw.fenceVa)), 64U, FALSE);
     const uint32_t cur = *gHw.fenceVa;
-    if (cur > gHw.retiredFence) {
-        gHw.retiredFence = cur;
+    uint32_t prev = __atomic_load_n(&gHw.retiredFence, __ATOMIC_ACQUIRE);
+    while (cur != prev && fenceReached(cur, prev)) {
+        if (__atomic_compare_exchange_n(&gHw.retiredFence, &prev, cur, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            publishSharedStatus();
+            break;
+        }
     }
     return cur;
 }
 
+static bool waitFenceHardware(uint32_t target, uint64_t maxUs, uint32_t *curOut)
+{
+    if (target == 0U) {
+        if (curOut) {
+            *curOut = pollFenceHardware();
+        }
+        return true;
+    }
+    uint64_t elapsedUs = 0ULL;
+    for (;;) {
+        const uint32_t cur = pollFenceHardware();
+        if (curOut) {
+            *curOut = cur;
+        }
+        if (fenceReached(cur, target)) {
+            return true;
+        }
+        if (elapsedUs >= maxUs) {
+            return false;
+        }
+        if (elapsedUs < 2000ULL) {
+            IODelay(20);
+            elapsedUs += 20ULL;
+        } else {
+            IOSleep(1);
+            elapsedUs += 1000ULL;
+        }
+    }
+}
+
+static void checkAndClearRbbmInterrupts()
+{
+    IOLockLock(gHw.lock);
+    const uint32_t intSt = hwRd32(gHw.gpuBase, A510_RBBM_INT_0_STATUS);
+    if (intSt != 0U) {
+        if ((intSt & kRbbmFaultMask) != 0U) {
+            const uint32_t hwFault = hwRd32(gHw.gpuBase, A510_CP_HW_FAULT);
+            __atomic_fetch_add(&gHw.faults, 1ULL, __ATOMIC_RELAXED);
+            IOLog("KenzoGpuKmd: GPU fault int=0x%x cp_hw_fault=0x%x faults=%llu\n",
+                  intSt, hwFault, static_cast<unsigned long long>(__atomic_load_n(&gHw.faults, __ATOMIC_RELAXED)));
+            publishSharedStatus();
+        }
+        hwWr32(gHw.gpuBase, A510_RBBM_INT_CLEAR_CMD, intSt);
+    }
+    IOLockUnlock(gHw.lock);
+}
+
 struct KmdClientBo {
     bool inUse;
+    bool freeing;
     bool imported;
     bool bounced;
     bool readOnly;
     bool mapped;
     bool cpuMapped;
     bool dirtyPending;
+    bool readPending;
+    bool manifestRead;
+    bool manifestWrite;
     uint32_t dirtyFence;
+    uint32_t lastSubmitFence;
+    uint64_t surfaceGen;
     int32_t poolSlab;      // >= 0 if backed by pre-reserved boot DMA pool
     uint32_t poolStartPage;
     uint32_t poolNumPages;
@@ -419,6 +601,8 @@ private:
     IOLock *clientLock = nullptr;
     bool handoffOnly = false;
     bool hasWriteList = false;
+    bool hasReadList = false;
+    uint32_t clientLastFence = 0U;
     uint64_t nextHandle = 1ULL;
     uint32_t nextToken = 1U;
     uint64_t nextQueueId = 1ULL;
@@ -434,8 +618,16 @@ private:
     bool queueOpen(uint64_t qid) const;
     void releaseBo(KmdClientBo *bo);
     void releaseAllBos();
-    void syncImportedToDma();
+    void syncImportedToDma(bool useManifestList);
     void syncDmaToImported(uint32_t retiredFence);
+    IOReturn submitCommon(uint64_t queue,
+                          uint64_t waitFence,
+                          uint64_t waitTimeoutNs,
+                          const uint8_t *rawIbs,
+                          uint32_t ibCount,
+                          bool useManifestList,
+                          void *outBuf,
+                          size_t outSize);
 };
 
 OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
@@ -539,7 +731,7 @@ void AGXDeviceUserClient::releaseAllBos()
     memset(queues, 0, sizeof(queues));
 }
 
-void AGXDeviceUserClient::syncImportedToDma()
+void AGXDeviceUserClient::syncImportedToDma(bool useManifestList)
 {
     if (!bos) {
         return;
@@ -547,17 +739,28 @@ void AGXDeviceUserClient::syncImportedToDma()
     const bool isKernelClient = (clientTask == kernel_task);
     for (uint32_t i = 0; i < kMaxClientBos; ++i) {
         KmdClientBo &bo = bos[i];
-        if (!bo.inUse) {
+        if (!bo.inUse || bo.freeing) {
             continue;
         }
-        if (bo.bounced && bo.userDesc && bo.dmaVa) {
-            if (!bo.readOnly && bo.dirtyFence == 0U) {
-                (void)bo.userDesc->readBytes(0, bo.dmaVa, static_cast<IOByteCount>(bo.bytes));
-                flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
+        if (bo.imported) {
+            if (useManifestList) {
+                if (!bo.manifestRead) {
+                    continue;
+                }
+            } else if (hasReadList) {
+                if (!bo.readPending) {
+                    continue;
+                }
             }
-        } else if (bo.imported && !bo.bounced && bo.pa && bo.bytes > 0ULL) {
-            if (!bo.readOnly && bo.dirtyFence == 0U) {
-                flush_dcache64(static_cast<addr64_t>(bo.pa), static_cast<unsigned>(bo.bytes), TRUE);
+            if (bo.bounced && bo.userDesc && bo.dmaVa) {
+                if (!bo.readOnly && bo.dirtyFence == 0U) {
+                    (void)bo.userDesc->readBytes(0, bo.dmaVa, static_cast<IOByteCount>(bo.bytes));
+                    flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
+                }
+            } else if (!bo.bounced && bo.pa && bo.bytes > 0ULL) {
+                if (!bo.readOnly && bo.dirtyFence == 0U) {
+                    flush_dcache64(static_cast<addr64_t>(bo.pa), static_cast<unsigned>(bo.bytes), TRUE);
+                }
             }
         } else if (isKernelClient && bo.dmaVa && bo.bytes > 0ULL) {
             flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
@@ -574,16 +777,14 @@ void AGXDeviceUserClient::syncDmaToImported(uint32_t retiredFence)
     const bool isKernelClient = (clientTask == kernel_task);
     for (uint32_t i = 0; i < kMaxClientBos; ++i) {
         KmdClientBo &bo = bos[i];
-        if (!bo.inUse || bo.readOnly) {
+        if (!bo.inUse || bo.freeing || bo.readOnly) {
             continue;
         }
         if (bo.imported) {
-            if (hasWriteList) {
-                if (bo.dirtyFence == 0U || retiredFence < bo.dirtyFence) {
-                    continue;
-                }
-                bo.dirtyFence = 0U;
+            if (bo.dirtyFence == 0U || !fenceReached(retiredFence, bo.dirtyFence)) {
+                continue;
             }
+            bo.dirtyFence = 0U;
             if (bo.bounced && bo.userDesc && bo.dmaVa) {
                 flush_dcache64(reinterpret_cast<addr64_t>(bo.dmaVa), static_cast<unsigned>(bo.bytes), FALSE);
                 (void)bo.userDesc->writeBytes(0, bo.dmaVa, static_cast<IOByteCount>(bo.bytes));
@@ -600,6 +801,15 @@ IOReturn AGXDeviceUserClient::clientClose()
 {
     if (clientLock) {
         IOLockLock(clientLock);
+        const uint32_t pendingFence = clientLastFence;
+        IOLockUnlock(clientLock);
+        // Drain any in-flight GPU work belonging to this client before returning
+        // pool slabs / backing descriptors so Adreno DMA cannot corrupt recycled RAM.
+        if (pendingFence != 0U && gHw.published) {
+            uint32_t cur = 0U;
+            (void)waitFenceHardware(pendingFence, kBoDrainTimeoutUs, &cur);
+        }
+        IOLockLock(clientLock);
         releaseAllBos();
         IOLockUnlock(clientLock);
     }
@@ -610,6 +820,13 @@ IOReturn AGXDeviceUserClient::clientClose()
 void AGXDeviceUserClient::free()
 {
     if (clientLock) {
+        IOLockLock(clientLock);
+        const uint32_t pendingFence = clientLastFence;
+        IOLockUnlock(clientLock);
+        if (pendingFence != 0U && gHw.published) {
+            uint32_t cur = 0U;
+            (void)waitFenceHardware(pendingFence, kBoDrainTimeoutUs, &cur);
+        }
         IOLockLock(clientLock);
         releaseAllBos();
         IOLockUnlock(clientLock);
@@ -631,6 +848,18 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
         return kIOReturnBadArgument;
     }
     *memory = nullptr;
+    if (type == NativeAdrenoStatusPageType) {
+        if (!gHw.statusDesc) {
+            return kIOReturnNotReady;
+        }
+        publishSharedStatus();
+        gHw.statusDesc->retain();
+        if (options) {
+            *options = kIOMapAnywhere | kIOMapReadOnly;
+        }
+        *memory = gHw.statusDesc;
+        return kIOReturnSuccess;
+    }
     IOLockLock(clientLock);
     IOMemoryDescriptor *found = nullptr;
     uint64_t mapPa = 0ULL;
@@ -638,7 +867,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,
     uint8_t *mapVa = nullptr;
     bool fromPool = false;
     for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (bos[i].inUse && !bos[i].imported && bos[i].cpuMapped && bos[i].cpuToken == type) {
+        if (bos[i].inUse && !bos[i].freeing && !bos[i].imported && bos[i].cpuMapped && bos[i].cpuToken == type) {
             if (bos[i].poolSlab >= 0) {
                 fromPool = true;
                 mapPa = bos[i].pa;
@@ -728,6 +957,117 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,
     return dispatchMethod(method, inPtr, inSz, outPtr, outSz);
 }
 
+// Assumes caller holds clientLock (released before returning).
+IOReturn AGXDeviceUserClient::submitCommon(uint64_t queue,
+                                           uint64_t waitFence,
+                                           uint64_t waitTimeoutNs,
+                                           const uint8_t *rawIbs,
+                                           uint32_t ibCount,
+                                           bool useManifestList,
+                                           void *outBuf,
+                                           size_t outSize)
+{
+    if (!outBuf || outSize != sizeof(NativeAdrenoAbiSubmitReply) ||
+        !rawIbs || ibCount == 0U || ibCount > NativeAdrenoAbiMaxBuffers) {
+        IOLockUnlock(clientLock);
+        return kIOReturnBadArgument;
+    }
+
+    // Honor optional wait_fence dependency before taking GPU ring lock or syncing bounce buffers.
+    if (waitFence != 0ULL) {
+        if (waitFence > 0xFFFFFFFFULL) {
+            IOLockUnlock(clientLock);
+            return kIOReturnBadArgument;
+        }
+        IOLockUnlock(clientLock);
+        uint32_t cur = 0U;
+        if (!waitFenceHardware(static_cast<uint32_t>(waitFence), waitTimeoutNs / 1000ULL, &cur)) {
+            return kIOReturnTimeout;
+        }
+        IOLockLock(clientLock);
+    }
+
+    if (!queueOpen(queue)) {
+        IOLockUnlock(clientLock);
+        return kIOReturnNotFound;
+    }
+
+    A510IbDesc ibs[NativeAdrenoAbiMaxBuffers] = {};
+    for (uint32_t i = 0U; i < ibCount; ++i) {
+        NativeAdrenoAbiSubmitBuffer b = {};
+        memcpy(&b, rawIbs + static_cast<size_t>(i) * sizeof(b), sizeof(b));
+        if (b.bytes == 0ULL || (b.bytes & 3ULL) != 0ULL || (b.iova & 3ULL) != 0ULL) {
+            IOLockUnlock(clientLock);
+            return kIOReturnBadArgument;
+        }
+        KmdClientBo *bo = findBo(b.handle);
+        if (!bo || bo->freeing || !bo->mapped ||
+            b.bytes > bo->bytes || b.iova < bo->pa || (b.iova - bo->pa) > (bo->bytes - b.bytes)) {
+            IOLockUnlock(clientLock);
+            return kIOReturnBadArgument;
+        }
+        ibs[i].iova = b.iova;
+        ibs[i].dwords = static_cast<uint32_t>(b.bytes / 4ULL);
+    }
+
+    syncImportedToDma(useManifestList);
+
+    // Lock order strictly clientLock -> gHw.lock so dirtyFence/lastSubmitFence updates
+    // and readPending clears are atomic with respect to concurrent WaitFence / BoFree.
+    IOLockLock(gHw.lock);
+    A510CoreOps ops = { &gHw, &kmdCoreRead32, &kmdCoreWrite32, &kmdCoreWmb, &kmdCoreUdelay };
+    uint32_t seqno = 0U;
+    const A510CoreStatus st = a510_ring_submit_ibs(&ops, &gHw.ring, ibs, ibCount, &seqno);
+    if (st == A510_CORE_OK) {
+        __atomic_store_n(&gHw.submittedFence, seqno, __ATOMIC_RELEASE);
+        publishSharedStatus();
+    }
+    IOLockUnlock(gHw.lock);
+
+    if (st != A510_CORE_OK) {
+        IOLockUnlock(clientLock);
+        return (st == A510_CORE_ERR_RING_FULL) ? kIOReturnBusy : kIOReturnIOError;
+    }
+
+    clientLastFence = seqno;
+    for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
+        KmdClientBo &bo = bos[i];
+        if (!bo.inUse || bo.freeing) {
+            continue;
+        }
+        if (bo.mapped) {
+            bo.lastSubmitFence = seqno;
+        }
+        if (!bo.imported || bo.readOnly) {
+            continue;
+        }
+        if (useManifestList) {
+            if (bo.manifestWrite) {
+                bo.dirtyFence = seqno;
+                bo.surfaceGen += 1ULL;
+            }
+        } else {
+            bo.readPending = false;
+            if (hasWriteList) {
+                if (bo.dirtyPending) {
+                    bo.dirtyPending = false;
+                    bo.dirtyFence = seqno;
+                    bo.surfaceGen += 1ULL;
+                }
+            } else {
+                bo.dirtyFence = seqno;
+                bo.surfaceGen += 1ULL;
+            }
+        }
+    }
+    IOLockUnlock(clientLock);
+
+    __atomic_fetch_add(&kenzo_gpu_kmd_stats[2], 1U, __ATOMIC_RELAXED);
+    NativeAdrenoAbiSubmitReply rep = { static_cast<uint64_t>(seqno) };
+    memcpy(outBuf, &rep, sizeof(rep));
+    return kIOReturnSuccess;
+}
+
 IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
                                              const void *inBuf,
                                              size_t inSize,
@@ -747,7 +1087,12 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         p.abi_version = NativeAdrenoAbiVersion;
         p.input_bits = 32U;
         p.output_bits = 32U;
-        p.flags = NativeAdrenoParamsHostImport;
+        p.flags = NativeAdrenoParamsHostImport |
+                  NativeAdrenoParamsSubmitManifest |
+                  NativeAdrenoParamsSubmitManifestSeed |
+                  NativeAdrenoParamsSubmitManifestFlex |
+                  (gHw.statusDesc ? NativeAdrenoParamsStatusPage : 0U) |
+                  (__atomic_load_n(&gHw.poolPressure, __ATOMIC_ACQUIRE) ? NativeAdrenoParamsMemoryPressure : 0U);
         p.max_bo_bytes = kMaxBoBytes;
         memcpy(outBuf, &p, sizeof(p));
         return kIOReturnSuccess;
@@ -914,6 +1259,7 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
                     return kIOReturnNoMemory;
                 }
                 const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                                          static_cast<IOOptionBits>(kIOMemoryMapperNone) |
                                           static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
                 bounceDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                     kernel_task, opts, static_cast<mach_vm_size_t>(req.bytes), 0xFFFFF000ULL);
@@ -990,7 +1336,7 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         }
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
-        if (!bo) {
+        if (!bo || bo->freeing) {
             IOLockUnlock(clientLock);
             return kIOReturnNotFound;
         }
@@ -1011,9 +1357,28 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         memcpy(&req, inBuf, sizeof(req));
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
-        if (!bo) {
+        if (!bo || bo->freeing) {
             IOLockUnlock(clientLock);
             return kIOReturnNotFound;
+        }
+        // Refuse freeing a BO while a live CPU mapping token is active so pool pages
+        // cannot be recycled to another client while still mapped via kIOMemoryTypePhysical64.
+        if (bo->cpuMapped) {
+            IOLockUnlock(clientLock);
+            return kIOReturnBusy;
+        }
+        const uint32_t waitFence = bo->lastSubmitFence;
+        if (waitFence != 0U && !fenceReached(pollFenceHardware(), waitFence)) {
+            bo->freeing = true;
+            IOLockUnlock(clientLock);
+            uint32_t cur = 0U;
+            (void)waitFenceHardware(waitFence, kBoDrainTimeoutUs, &cur);
+            IOLockLock(clientLock);
+            bo = findBo(req.handle);
+            if (!bo) {
+                IOLockUnlock(clientLock);
+                return kIOReturnSuccess;
+            }
         }
         releaseBo(bo);
         IOLockUnlock(clientLock);
@@ -1029,7 +1394,7 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         memcpy(&req, inBuf, sizeof(req));
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
-        if (!bo || bo->imported || (bo->poolSlab < 0 && !bo->dmaDesc)) {
+        if (!bo || bo->freeing || bo->imported || (bo->poolSlab < 0 && !bo->dmaDesc)) {
             IOLockUnlock(clientLock);
             IOLog("KenzoGpuKmd: BoCpuMap refused h=%llu bo=%p imp=%d slab=%d desc=%p\n",
                   static_cast<unsigned long long>(req.handle), bo,
@@ -1039,10 +1404,14 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
             return bo ? kIOReturnUnsupported : kIOReturnNotFound;
         }
         if (!bo->cpuMapped) {
-            bo->cpuToken = nextToken++;
-            if (nextToken == 0U) {
-                nextToken = 1U;
+            uint32_t tok = nextToken++;
+            if (tok == 0U || tok == NativeAdrenoStatusPageType) {
+                tok = nextToken++;
             }
+            if (nextToken == 0U || nextToken == NativeAdrenoStatusPageType) {
+                ++nextToken;
+            }
+            bo->cpuToken = tok;
             bo->cpuMapped = true;
         }
         NativeAdrenoAbiBoCpuMapReply rep = { bo->cpuToken, 0U, bo->bytes };
@@ -1057,9 +1426,12 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         }
         NativeAdrenoAbiBoCpuUnmap req = {};
         memcpy(&req, inBuf, sizeof(req));
+        if (req.reserved != 0U) {
+            return kIOReturnBadArgument;
+        }
         IOLockLock(clientLock);
         KmdClientBo *bo = findBo(req.handle);
-        if (!bo || !bo->cpuMapped || bo->cpuToken != req.token) {
+        if (!bo || bo->freeing || !bo->cpuMapped || bo->cpuToken != req.token) {
             IOLockUnlock(clientLock);
             return kIOReturnBadArgument;
         }
@@ -1114,62 +1486,208 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
     }
 
     case NativeAdrenoMethodSubmit: {
-        if (!inBuf || inSize != sizeof(NativeAdrenoAbiSubmit) ||
+        if (!inBuf || (inSize != sizeof(NativeAdrenoAbiSubmit) && inSize != sizeof(NativeAdrenoAbiSubmitScoped)) ||
             !outBuf || outSize != sizeof(NativeAdrenoAbiSubmitReply)) {
             return kIOReturnBadArgument;
         }
-        NativeAdrenoAbiSubmit req = {};
-        memcpy(&req, inBuf, sizeof(req));
-        if (req.buffer_count == 0U || req.buffer_count > NativeAdrenoAbiMaxBuffers || req.reserved != 0U) {
+        const uint32_t maxSlots = (inSize == sizeof(NativeAdrenoAbiSubmitScoped))
+            ? NativeAdrenoAbiScopedMaxBuffers : NativeAdrenoAbiMaxBuffers;
+        const auto *bytes = static_cast<const uint8_t *>(inBuf);
+        uint32_t bufferCount = 0U, reserved = 0U;
+        uint64_t queue = 0ULL, waitFence = 0ULL, waitTimeoutNs = 0ULL;
+        memcpy(&bufferCount, bytes + 0, 4);
+        memcpy(&reserved, bytes + 4, 4);
+        memcpy(&queue, bytes + 8, 8);
+        memcpy(&waitFence, bytes + 16, 8);
+        memcpy(&waitTimeoutNs, bytes + 24, 8);
+
+        const bool scopedImports = (reserved & NativeAdrenoSubmitScopedImports) != 0U;
+        const uint32_t importCount = scopedImports ? (reserved & NativeAdrenoSubmitScopedImportMask) : 0U;
+        if (bufferCount == 0U || bufferCount > NativeAdrenoAbiMaxBuffers ||
+            (!scopedImports && reserved != 0U) ||
+            (scopedImports && (reserved & ~(NativeAdrenoSubmitScopedImports | NativeAdrenoSubmitScopedImportMask)) != 0U) ||
+            (scopedImports && importCount > (maxSlots - bufferCount))) {
             return kIOReturnBadArgument;
         }
-        A510IbDesc ibs[NativeAdrenoAbiMaxBuffers] = {};
-        IOLockLock(clientLock);
-        if (!queueOpen(req.queue)) {
-            IOLockUnlock(clientLock);
-            return kIOReturnNotFound;
-        }
-        for (uint32_t i = 0; i < req.buffer_count; ++i) {
-            const NativeAdrenoAbiSubmitBuffer &b = req.buffers[i];
-            if (b.bytes == 0ULL || (b.bytes & 3ULL) != 0ULL) {
-                IOLockUnlock(clientLock);
-                return kIOReturnBadArgument;
-            }
-            KmdClientBo *bo = findBo(b.handle);
-            if (!bo || !bo->mapped || b.iova < bo->pa || b.iova + b.bytes > bo->pa + bo->bytes) {
-                IOLockUnlock(clientLock);
-                return kIOReturnBadArgument;
-            }
-            ibs[i].iova = b.iova;
-            ibs[i].dwords = static_cast<uint32_t>(b.bytes / 4ULL);
-        }
-        syncImportedToDma();
-        IOLockUnlock(clientLock);
 
-        IOLockLock(gHw.lock);
-        A510CoreOps ops = { &gHw, &kmdCoreRead32, &kmdCoreWrite32, &kmdCoreWmb, &kmdCoreUdelay };
-        uint32_t seqno = 0U;
-        const A510CoreStatus st = a510_ring_submit_ibs(&ops, &gHw.ring, ibs, req.buffer_count, &seqno);
-        if (st == A510_CORE_OK) {
-            gHw.submittedFence = seqno;
-        }
-        IOLockUnlock(gHw.lock);
-
-        if (st != A510_CORE_OK) {
-            return (st == A510_CORE_ERR_RING_FULL) ? kIOReturnBusy : kIOReturnIOError;
-        }
         IOLockLock(clientLock);
-        if (hasWriteList && bos) {
-            for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
-                if (bos[i].inUse && bos[i].dirtyPending) {
-                    bos[i].dirtyPending = false;
-                    bos[i].dirtyFence = seqno;
+        for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
+            bos[i].manifestRead = false;
+            bos[i].manifestWrite = false;
+        }
+        if (scopedImports) {
+            const uint8_t *impBase = bytes + 32U + static_cast<size_t>(bufferCount) * sizeof(NativeAdrenoAbiSubmitBuffer);
+            for (uint32_t i = 0U; i < importCount; ++i) {
+                NativeAdrenoAbiSubmitBuffer entry = {};
+                memcpy(&entry, impBase + static_cast<size_t>(i) * sizeof(entry), sizeof(entry));
+                if (entry.iova != 0ULL ||
+                    (entry.bytes != NativeAdrenoScopedImportRead &&
+                     entry.bytes != NativeAdrenoScopedImportScanoutWrite &&
+                     entry.bytes != NativeAdrenoScopedImportReadWrite)) {
+                    IOLockUnlock(clientLock);
+                    return kIOReturnBadArgument;
+                }
+                KmdClientBo *bo = findBo(entry.handle);
+                if (!bo || bo->freeing || !bo->mapped || !bo->imported) {
+                    IOLockUnlock(clientLock);
+                    return kIOReturnBadArgument;
+                }
+                if (entry.bytes == NativeAdrenoScopedImportRead || entry.bytes == NativeAdrenoScopedImportReadWrite) {
+                    bo->manifestRead = true;
+                }
+                if (entry.bytes == NativeAdrenoScopedImportScanoutWrite || entry.bytes == NativeAdrenoScopedImportReadWrite) {
+                    bo->manifestWrite = true;
                 }
             }
         }
+        return submitCommon(queue, waitFence, waitTimeoutNs, bytes + 32U, bufferCount, scopedImports, outBuf, outSize);
+    }
+
+    case NativeAdrenoMethodSubmitManifest: {
+        if (!inBuf || inSize != sizeof(NativeAdrenoAbiSubmitManifest) ||
+            !outBuf || outSize != sizeof(NativeAdrenoAbiSubmitReply)) {
+            return kIOReturnBadArgument;
+        }
+        const auto *bytes = static_cast<const uint8_t *>(inBuf);
+        uint32_t bufferCount = 0U, baseReserved = 0U, manifestFlags = 0U, accessCount = 0U;
+        uint64_t queue = 0ULL, waitFence = 0ULL, waitTimeoutNs = 0ULL;
+        memcpy(&bufferCount, bytes + 0, 4);
+        memcpy(&baseReserved, bytes + 4, 4);
+        memcpy(&queue, bytes + 8, 8);
+        memcpy(&waitFence, bytes + 16, 8);
+        memcpy(&waitTimeoutNs, bytes + 24, 8);
+        const size_t metaOff = sizeof(NativeAdrenoAbiSubmit);
+        memcpy(&manifestFlags, bytes + metaOff + 0, 4);
+        memcpy(&accessCount, bytes + metaOff + 4, 4);
+
+        const bool hasCpuTags = (manifestFlags & NativeAdrenoManifestFlagHasCpuTags) != 0U;
+        const uint32_t maxEntries = hasCpuTags ? NativeAdrenoAbiMaxManifestAccesses : NativeAdrenoAbiMaxManifestLegacyAccesses;
+        if (bufferCount == 0U || bufferCount > NativeAdrenoAbiMaxBuffers ||
+            baseReserved != 0U || accessCount > maxEntries ||
+            (manifestFlags & ~NativeAdrenoManifestFlagKnownMask) != 0U) {
+            return kIOReturnBadArgument;
+        }
+
+        const uint32_t reasons = (manifestFlags >> NativeAdrenoManifestReasonShift) & NativeAdrenoManifestReasonMask;
+        bool complete = ((manifestFlags & NativeAdrenoManifestFlagHasManifest) != 0U) &&
+                        ((manifestFlags & NativeAdrenoManifestFlagComplete) != 0U) &&
+                        (reasons == 0U);
+        const uint8_t *rawAcc = bytes + metaOff + 16U;
+
+        IOLockLock(clientLock);
+        for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
+            bos[i].manifestRead = false;
+            bos[i].manifestWrite = false;
+        }
+        for (uint32_t i = 0U; i < accessCount; ++i) {
+            uint64_t h = 0ULL;
+            uint32_t offPages = 0U, pagesAndFlags = 0U;
+            if (hasCpuTags) {
+                NativeAdrenoAbiSubmitAccess a = {};
+                memcpy(&a, rawAcc + static_cast<size_t>(i) * sizeof(a), sizeof(a));
+                h = a.handle;
+                offPages = a.offset_pages;
+                pagesAndFlags = a.pages_and_flags;
+            } else {
+                NativeAdrenoAbiSubmitAccessLegacy a = {};
+                memcpy(&a, rawAcc + static_cast<size_t>(i) * sizeof(a), sizeof(a));
+                h = a.handle;
+                offPages = a.offset_pages;
+                pagesAndFlags = a.pages_and_flags;
+            }
+            const uint32_t pages = pagesAndFlags & NativeAdrenoAccessPageCountMask;
+            const uint32_t acc = (pagesAndFlags >> 30) & 3U;
+            KmdClientBo *bo = findBo(h);
+            const uint64_t offBytes = static_cast<uint64_t>(offPages) << 12;
+            const uint64_t lenBytes = static_cast<uint64_t>(pages) << 12;
+            if (!bo || bo->freeing || !bo->mapped || pages == 0U || acc == 0U ||
+                offBytes > bo->bytes || lenBytes > (bo->bytes - offBytes)) {
+                complete = false;
+                continue;
+            }
+            if (acc & 1U) {
+                bo->manifestRead = true;
+            }
+            if (acc & 2U) {
+                bo->manifestWrite = true;
+            }
+        }
+        return submitCommon(queue, waitFence, waitTimeoutNs, bytes + 32U, bufferCount, complete, outBuf, outSize);
+    }
+
+    case NativeAdrenoMethodSubmitManifestFlex: {
+        if (!inBuf || inSize < sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) ||
+            inSize > NativeAdrenoAbiMaxManifestFlexWireBytes ||
+            !outBuf || outSize != sizeof(NativeAdrenoAbiSubmitReply)) {
+            return kIOReturnBadArgument;
+        }
+        NativeAdrenoAbiSubmitManifestFlexHdr hdr = {};
+        memcpy(&hdr, inBuf, sizeof(hdr));
+        if (hdr.buffer_count == 0U ||
+            hdr.buffer_count > NativeAdrenoAbiMaxManifestFlexBuffers ||
+            hdr.access_count > NativeAdrenoAbiMaxManifestFlexAccesses ||
+            (hdr.buffer_count + hdr.access_count) > NativeAdrenoAbiMaxManifestFlexEntries ||
+            hdr.reserved != 0U ||
+            (hdr.manifest_flags & ~NativeAdrenoManifestFlagKnownMask) != 0U) {
+            return kIOReturnBadArgument;
+        }
+        const size_t expectedBytes = sizeof(hdr) +
+            static_cast<size_t>(hdr.buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer) +
+            static_cast<size_t>(hdr.access_count) * sizeof(NativeAdrenoAbiSubmitAccess);
+        if (inSize != expectedBytes) {
+            return kIOReturnBadArgument;
+        }
+
+        const uint32_t reasons = (hdr.manifest_flags >> NativeAdrenoManifestReasonShift) & NativeAdrenoManifestReasonMask;
+        bool complete = ((hdr.manifest_flags & NativeAdrenoManifestFlagHasManifest) != 0U) &&
+                        ((hdr.manifest_flags & NativeAdrenoManifestFlagComplete) != 0U) &&
+                        (reasons == 0U);
+        const auto *bytes = static_cast<const uint8_t *>(inBuf);
+        const uint8_t *rawIbs = bytes + sizeof(hdr);
+        const uint8_t *rawAcc = rawIbs + static_cast<size_t>(hdr.buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer);
+
+        IOLockLock(clientLock);
+        for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
+            bos[i].manifestRead = false;
+            bos[i].manifestWrite = false;
+        }
+        for (uint32_t i = 0U; i < hdr.access_count; ++i) {
+            NativeAdrenoAbiSubmitAccess a = {};
+            memcpy(&a, rawAcc + static_cast<size_t>(i) * sizeof(a), sizeof(a));
+            const uint32_t pages = a.pages_and_flags & NativeAdrenoAccessPageCountMask;
+            const uint32_t acc = (a.pages_and_flags >> 30) & 3U;
+            KmdClientBo *bo = findBo(a.handle);
+            const uint64_t offBytes = static_cast<uint64_t>(a.offset_pages) << 12;
+            const uint64_t lenBytes = static_cast<uint64_t>(pages) << 12;
+            if (!bo || bo->freeing || !bo->mapped || pages == 0U || acc == 0U ||
+                offBytes > bo->bytes || lenBytes > (bo->bytes - offBytes)) {
+                complete = false;
+                continue;
+            }
+            if (acc & 1U) {
+                bo->manifestRead = true;
+            }
+            if (acc & 2U) {
+                bo->manifestWrite = true;
+            }
+        }
+        return submitCommon(hdr.queue, hdr.wait_fence, hdr.wait_timeout_ns, rawIbs, hdr.buffer_count, complete, outBuf, outSize);
+    }
+
+    case NativeAdrenoMethodGetSurfaceGen: {
+        if (!inBuf || inSize != sizeof(NativeAdrenoAbiSurfaceGenQuery) ||
+            !outBuf || outSize != sizeof(NativeAdrenoAbiSurfaceGenReply)) {
+            return kIOReturnBadArgument;
+        }
+        NativeAdrenoAbiSurfaceGenQuery req = {};
+        memcpy(&req, inBuf, sizeof(req));
+        NativeAdrenoAbiSurfaceGenReply rep = { 0ULL };
+        IOLockLock(clientLock);
+        KmdClientBo *bo = findBo(req.handle);
+        if (bo && !bo->freeing && bo->mapped && bo->imported) {
+            rep.gen = bo->surfaceGen;
+        }
         IOLockUnlock(clientLock);
-        __atomic_fetch_add(&kenzo_gpu_kmd_stats[2], 1U, __ATOMIC_RELAXED);
-        NativeAdrenoAbiSubmitReply rep = { static_cast<uint64_t>(seqno) };
         memcpy(outBuf, &rep, sizeof(rep));
         return kIOReturnSuccess;
     }
@@ -1183,38 +1701,15 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         if (req.fence == 0ULL) {
             return kIOReturnSuccess;
         }
-        const uint32_t target = static_cast<uint32_t>(req.fence);
-        bool done = false;
-        uint32_t cur = 0U;
-        const uint64_t maxUs = req.timeout_ns / 1000ULL;
-        uint64_t elapsedUs = 0ULL;
-        for (;;) {
-            cur = pollFenceHardware();
-            if (cur >= target) {
-                done = true;
-                break;
-            }
-            if (elapsedUs >= maxUs) {
-                break;
-            }
-            if (elapsedUs < 2000ULL) {
-                IODelay(20);
-                elapsedUs += 20ULL;
-            } else {
-                IOSleep(1);
-                elapsedUs += 1000ULL;
-            }
+        if (req.fence > 0xFFFFFFFFULL) {
+            return kIOReturnBadArgument;
         }
-        if (!done) {
+        uint32_t cur = 0U;
+        if (!waitFenceHardware(static_cast<uint32_t>(req.fence), req.timeout_ns / 1000ULL, &cur)) {
+            checkAndClearRbbmInterrupts();
             return kIOReturnTimeout;
         }
-        // Clear pending RBBM interrupt status cleanly
-        IOLockLock(gHw.lock);
-        const uint32_t intSt = hwRd32(gHw.gpuBase, A510_RBBM_INT_0_STATUS);
-        if (intSt != 0U) {
-            hwWr32(gHw.gpuBase, A510_RBBM_INT_CLEAR_CMD, intSt);
-        }
-        IOLockUnlock(gHw.lock);
+        checkAndClearRbbmInterrupts();
 
         IOLockLock(clientLock);
         syncDmaToImported(cur);
@@ -1240,7 +1735,10 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         if (inSize != 0U || !outBuf || outSize != sizeof(NativeAdrenoAbiStatus)) {
             return kIOReturnBadArgument;
         }
-        NativeAdrenoAbiStatus rep = { gHw.faults, gHw.suspends };
+        NativeAdrenoAbiStatus rep = {
+            __atomic_load_n(&gHw.faults, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gHw.suspends, __ATOMIC_ACQUIRE),
+        };
         memcpy(outBuf, &rep, sizeof(rep));
         return kIOReturnSuccess;
     }
@@ -1265,7 +1763,7 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
             memcpy(clientMeta, req.text, req.bytes);
         } else {
             KmdClientBo *bo = findBo(req.handle);
-            if (!bo) {
+            if (!bo || bo->freeing) {
                 IOLockUnlock(clientLock);
                 return kIOReturnNotFound;
             }
@@ -1283,6 +1781,9 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         }
         NativeAdrenoAbiMetadata req = {};
         memcpy(&req, inBuf, sizeof(req));
+        if (req.reserved != 0U || req.bytes > NativeAdrenoAbiMetadataBytes) {
+            return kIOReturnBadArgument;
+        }
         NativeAdrenoAbiMetadata rep = {};
         rep.handle = req.handle;
         IOLockLock(clientLock);
@@ -1292,7 +1793,7 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
             memcpy(rep.text, clientMeta, n);
         } else {
             KmdClientBo *bo = findBo(req.handle);
-            if (!bo) {
+            if (!bo || bo->freeing) {
                 IOLockUnlock(clientLock);
                 return kIOReturnNotFound;
             }
@@ -1314,8 +1815,10 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
         if (req.foreground > 5U || req.foreground == 3U || req.background > 5U) {
             return kIOReturnBadArgument;
         }
+        IOLockLock(clientLock);
         prioFg = req.foreground;
         prioBg = req.background;
+        IOLockUnlock(clientLock);
         return kIOReturnSuccess;
     }
 
@@ -1330,7 +1833,7 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
             hasWriteList = true;
             if (req.count == 1U && req.words[0] == 0xFFFFFFFFU) {
                 for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
-                    if (bos[i].inUse && bos[i].imported && !bos[i].readOnly) {
+                    if (bos[i].inUse && !bos[i].freeing && bos[i].imported && !bos[i].readOnly) {
                         bos[i].dirtyPending = true;
                     }
                 }
@@ -1339,8 +1842,33 @@ IOReturn AGXDeviceUserClient::dispatchMethod(uint32_t method,
                     const uint64_t h = static_cast<uint64_t>(req.words[k]) |
                                        (static_cast<uint64_t>(req.words[k + 1U]) << 32);
                     KmdClientBo *bo = findBo(h);
-                    if (bo && bo->imported && !bo->readOnly) {
+                    if (bo && !bo->freeing && bo->imported && !bo->readOnly) {
                         bo->dirtyPending = true;
+                    }
+                }
+            }
+            IOLockUnlock(clientLock);
+        } else if (req.kind == kNoteDirtyReadKind && req.count <= NativeAdrenoNoteWords) {
+            IOLockLock(clientLock);
+            hasReadList = true;
+            // Accumulate across multiple Note calls (>15 BOs per submit); count == 0 explicitly clears.
+            if (req.count == 0U) {
+                for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
+                    bos[i].readPending = false;
+                }
+            } else if (req.count == 1U && req.words[0] == 0xFFFFFFFFU) {
+                for (uint32_t i = 0U; i < kMaxClientBos; ++i) {
+                    if (bos[i].inUse && !bos[i].freeing && bos[i].imported && !bos[i].readOnly) {
+                        bos[i].readPending = true;
+                    }
+                }
+            } else {
+                for (uint32_t k = 0U; k + 1U < req.count; k += 2U) {
+                    const uint64_t h = static_cast<uint64_t>(req.words[k]) |
+                                       (static_cast<uint64_t>(req.words[k + 1U]) << 32);
+                    KmdClientBo *bo = findBo(h);
+                    if (bo && !bo->freeing && bo->imported && !bo->readOnly) {
+                        bo->readPending = true;
                     }
                 }
             }
@@ -1413,7 +1941,7 @@ extern "C" bool kenzo_gpu_kmd_fences(uint32_t *submitted, uint32_t *retired)
     if (!gHw.published || !submitted || !retired) {
         return false;
     }
-    *submitted = gHw.submittedFence;
+    *submitted = __atomic_load_n(&gHw.submittedFence, __ATOMIC_ACQUIRE);
     *retired = pollFenceHardware();
     return true;
 }
@@ -1472,15 +2000,20 @@ static bool runKmdSelfTest()
         };
         (void)ibMd->writeBytes(0, pkt, sizeof(pkt));
 
-        NativeAdrenoAbiSubmit sub = {};
-        sub.buffer_count = 1U;
-        sub.buffers[0] = { ibAlloc.handle, ibMap.iova, sizeof(pkt) };
-        NativeAdrenoAbiSubmitReply subRep = {};
-        ok = (uc->dispatchMethod(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &subRep, sizeof(subRep)) == kIOReturnSuccess);
-        if (ok) {
-            gotFence = subRep.fence;
-            NativeAdrenoAbiWaitFence wf = { subRep.fence, 100000000ULL }; // 100 ms
-            ok = (uc->dispatchMethod(NativeAdrenoMethodWaitFence, &wf, sizeof(wf), nullptr, 0) == kIOReturnSuccess);
+        NativeAdrenoAbiSubmit *sub = IONewZero(NativeAdrenoAbiSubmit, 1);
+        if (!sub) {
+            ok = false;
+        } else {
+            sub->buffer_count = 1U;
+            sub->buffers[0] = { ibAlloc.handle, ibMap.iova, sizeof(pkt) };
+            NativeAdrenoAbiSubmitReply subRep = {};
+            ok = (uc->dispatchMethod(NativeAdrenoMethodSubmit, sub, sizeof(*sub), &subRep, sizeof(subRep)) == kIOReturnSuccess);
+            IODelete(sub, NativeAdrenoAbiSubmit, 1);
+            if (ok) {
+                gotFence = subRep.fence;
+                NativeAdrenoAbiWaitFence wf = { subRep.fence, 100000000ULL }; // 100 ms
+                ok = (uc->dispatchMethod(NativeAdrenoMethodWaitFence, &wf, sizeof(wf), nullptr, 0) == kIOReturnSuccess);
+            }
         }
         if (ok) {
             (void)scMd->readBytes(0, &gotVal, 4);
@@ -1535,8 +2068,10 @@ extern "C" bool kenzo_gpu_kmd_publish(uintptr_t gpuBase,
     gHw.ringRegionBytes = ringRegionBytes;
     gHw.ring = *ringState;
     gHw.fenceVa = fenceVa;
-    gHw.submittedFence = ringState->next_seqno > 0U ? (ringState->next_seqno - 1U) : 0U;
-    gHw.retiredFence = pollFenceHardware();
+    __atomic_store_n(&gHw.submittedFence, ringState->next_seqno > 0U ? (ringState->next_seqno - 1U) : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHw.retiredFence, 0U, __ATOMIC_RELEASE);
+    (void)pollFenceHardware();
+    initSharedStatusPage();
     initBootDmaPool();
     gHw.published = true;
 
@@ -1561,8 +2096,14 @@ extern "C" bool kenzo_gpu_kmd_publish(uintptr_t gpuBase,
                     accel->setName("AGXAccelerator");
                     accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
                     accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+                    // Without per-process SMMU isolation, keep untrusted browser processes out of
+                    // direct PM4 submission by default; allow opt-in via kenzo-gpu-grant-safari=1.
+                    unsigned grantSafari = 0U;
+                    PE_parse_boot_argn("kenzo-gpu-grant-safari", &grantSafari, sizeof(grantSafari));
                     accel->setProperty("NativeSandboxGrantProcess",
-                                       "backboardd,SpringBoard,adrenoprobed,iconservicesagent,CoreServicesUIAgent,Preferences,MobileSafari,mediaserverd,MTLCompilerService,WindowServer");
+                                       grantSafari == 1U
+                                           ? "backboardd,SpringBoard,adrenoprobed,iconservicesagent,CoreServicesUIAgent,Preferences,MobileSafari,mediaserverd,MTLCompilerService,WindowServer"
+                                           : "backboardd,SpringBoard,adrenoprobed,iconservicesagent,CoreServicesUIAgent,Preferences,mediaserverd,MTLCompilerService,WindowServer");
                     OSNumber *chipNum = OSNumber::withNumber(static_cast<uint64_t>(A510_CHIP_ID_EXPECTED), 32);
                     if (chipNum) {
                         accel->setProperty("NativeAdrenoChipId", chipNum);
@@ -1580,16 +2121,40 @@ extern "C" bool kenzo_gpu_kmd_publish(uintptr_t gpuBase,
         }
     }
 
+    if (gHw.accel == nullptr) {
+        // Never leave gHw.published == true when returning false (caller unmaps gpuBase).
+        gHw.published = false;
+        releaseBootDmaPool();
+        if (gHw.poolLock) {
+            IOLockFree(gHw.poolLock);
+            gHw.poolLock = nullptr;
+        }
+        if (gHw.statusDesc) {
+            gHw.statusDesc->complete();
+            gHw.statusDesc->release();
+            gHw.statusDesc = nullptr;
+            gHw.statusVa = nullptr;
+        }
+        if (gHw.lock) {
+            IOLockFree(gHw.lock);
+            gHw.lock = nullptr;
+        }
+        gHw.gpuBase = 0;
+        gHw.ringDesc = nullptr;
+        gHw.ringVa = nullptr;
+        gHw.ringRegionBytes = 0;
+        gHw.fenceVa = nullptr;
+        return false;
+    }
+
     unsigned selfTest = 1;
     PE_parse_boot_argn("kenzo-gpu-kmdtest", &selfTest, sizeof(selfTest));
     if (selfTest != 0U) {
-        if (runKmdSelfTest() && gHw.accel != nullptr) {
+        if (runKmdSelfTest()) {
             kenzo_gpu_probe_state = 0xAU; // GA = AGXAccelerator + NativeAdrenoABI v2 KMD 100% VERIFIED!
-            return true;
         }
-    } else if (gHw.accel != nullptr) {
+    } else {
         kenzo_gpu_probe_state = 0xAU;
-        return true;
     }
-    return gHw.accel != nullptr;
+    return true;
 }

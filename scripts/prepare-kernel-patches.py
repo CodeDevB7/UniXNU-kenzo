@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Prepare UniXNU kernel and ArmCpu GICv2 patches for the Kenzo (MSM8956) board build."""
 
 from pathlib import Path

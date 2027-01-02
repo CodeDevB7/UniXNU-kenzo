@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build libNativeLegacyDisplay.late.a for Kenzo (iPadOS 17.7.11 21H461).
 
 Uses the verified 358-slot IOMobileFramebufferLegacy prelink table committed in
@@ -524,6 +525,12 @@ public:
         gpu_kmd_src,
         accel_src,
         hid_src,
+        ROOT / "kits/kenzo/KenzoSpmi.h",
+        ROOT / "kits/kenzo/NativeAdrenoABI.h",
+        ROOT / "kits/kenzo/NativeAdrenoA510Core.h",
+        ROOT / "kits/kenzo/NativeAdrenoA510Core.c",
+        ROOT / "kits/kenzo/NativeAdrenoA510HwInit.h",
+        ROOT / "kits/kenzo/NativeAdrenoA510PM4.h",
         table_path,
         hid_table_path,
     ]

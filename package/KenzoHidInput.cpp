@@ -229,12 +229,18 @@ static void install(IORegistryEntry *driver) {
     native_touch_edge_stats[0]=1;
 }
 #else
+static constexpr unsigned kDriverSlots=220;
+static_assert(kDriverSlots>kDispatch && kDriverSlots<=kSlots,"the dispatch slot lies in the table");
 static void install(IORegistryEntry *driver) {
     if(originalDispatch || !driver)return;
+    const OSMetaClass *meta=driver->getMetaClass();
+    const char *name=meta?meta->getClassName():nullptr;
+    if(!name || (strcmp(name,"IOHIDEventDriver") && strcmp(name,"AppleUserHIDEventService")))return;
     uintptr_t *table=*reinterpret_cast<uintptr_t **>(driver);
-    uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kSlots*sizeof(uintptr_t)));
+    if(!table || !table[kDispatch])return;
+    uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kDriverSlots*sizeof(uintptr_t)));
     if(!copy)return;
-    memcpy(copy,table,kSlots*sizeof(uintptr_t));
+    memcpy(copy,table,kDriverSlots*sizeof(uintptr_t));
     originalDispatch=copy[kDispatch];copy[kDispatch]=(uintptr_t)&dispatch;
     __asm__ volatile("dmb ish":::"memory");
     *reinterpret_cast<uintptr_t **>(driver)=copy;

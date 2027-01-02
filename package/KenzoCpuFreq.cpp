@@ -158,7 +158,7 @@ static uint32_t readBuckMv(uint16_t ppid, uint8_t *typeOut = nullptr, uint8_t *s
     }
     if (type == 0x22U && sub == 0x0DU) { // ULT_HF
         return (vset <= 0x5FU) ? (375U + (static_cast<uint32_t>(vset) * 25U) / 2U)
-                               : (750U + static_cast<uint32_t>(vset & 0x9FU) * 25U);
+                               : (750U + static_cast<uint32_t>(vset & 0x1FU) * 25U);
     }
     return (range == 0U) ? (80U + static_cast<uint32_t>(vset) * 5U)
                          : (160U + static_cast<uint32_t>(vset) * 10U);

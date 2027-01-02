@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
-          ref: c34f018aafd6befd5dc93c05a8dccd5bdce6724b
+          ref: c2ed8a2608a9b2e791ea040fd1b7252d08bdba2c
           path: UniXNU
           submodules: recursive
 

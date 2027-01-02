@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build Kenzo's SdhciBlock + RamBlock archive and bind shared IOStorageFamily imports."""
 import argparse
 import json

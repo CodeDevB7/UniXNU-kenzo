@@ -116,7 +116,8 @@ bool KenzoBacklight::applyHardwareLevel(uint32_t level)
     }
     if (level == 0) {
         if (inBootGrace()) {
-            level = lastActiveLevel >= kMinVisible ? lastActiveLevel : 2048U;
+            const uint32_t active = __atomic_load_n(&lastActiveLevel, __ATOMIC_RELAXED);
+            level = active >= kMinVisible ? active : 2048U;
         } else {
             const uint8_t off = 0x00U;
             if (!kenzo_spmi::writeBytes(ctrlCh, kRegModEn, &off, 1)) {
@@ -256,7 +257,7 @@ IOReturn KenzoBacklight::setProperties(OSObject *properties)
             goal = static_cast<uint32_t>(requested) > kMaxLevel ? kMaxLevel : static_cast<uint32_t>(requested);
         }
         if (goal >= kMinVisible) {
-            lastActiveLevel = goal;
+            __atomic_store_n(&lastActiveLevel, goal, __ATOMIC_RELAXED);
         }
     } else {
         return kIOReturnSuccess;
@@ -340,7 +341,8 @@ bool KenzoBacklight::startBacklight()
 void KenzoBacklight::setDisplayPower(bool on)
 {
     __atomic_store_n(&gDisplayPowerOn, on ? 1U : 0U, __ATOMIC_RELEASE);
-    const uint32_t goal = on ? (lastActiveLevel >= kMinVisible ? lastActiveLevel : 2048U) : 0U;
+    const uint32_t active = __atomic_load_n(&lastActiveLevel, __ATOMIC_RELAXED);
+    const uint32_t goal = on ? (active >= kMinVisible ? active : 2048U) : 0U;
     __atomic_store_n(&pendingReq, (1ULL << 63) | (static_cast<uint64_t>(goal) << 16), __ATOMIC_RELEASE);
     if (fadeTimer) {
         fadeTimer->setTimeoutUS(1);
@@ -367,6 +369,17 @@ void KenzoBacklight::stop(IOService *provider)
 
 void KenzoBacklight::free()
 {
+    if (gKenzoBacklight == this) {
+        gKenzoBacklight = nullptr;
+    }
+    if (fadeTimer) {
+        fadeTimer->cancelTimeout();
+        if (workLoop) {
+            workLoop->removeEventSource(fadeTimer);
+        }
+        OSSafeReleaseNULL(fadeTimer);
+    }
+    OSSafeReleaseNULL(workLoop);
     ctrlCh.release();
     sinkCh.release();
     IOService::free();

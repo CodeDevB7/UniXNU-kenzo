@@ -250,9 +250,15 @@ int kenzo_boot_policy(void *process, uint64_t scratch)
     }
 
     policy[0] = 0;
-    strlcat(policy, policy_head, sizeof(policy));
+    if (strlcat(policy, policy_head, sizeof(policy)) >= sizeof(policy)) {
+        kenzo_boot_policy_status = EINVAL;
+        return EINVAL;
+    }
     if (disable_wdt == 1) {
-        strlcat(policy, policy_watchdogd, sizeof(policy));
+        if (strlcat(policy, policy_watchdogd, sizeof(policy)) >= sizeof(policy)) {
+            kenzo_boot_policy_status = EINVAL;
+            return EINVAL;
+        }
     }
     if (lite == 1) {
         for (const char *c = lite_jobs; *c;) {
@@ -268,7 +274,10 @@ int kenzo_boot_policy(void *process, uint64_t scratch)
             return error;
         }
     }
-    strlcat(policy, policy_tail, sizeof(policy));
+    if (strlcat(policy, policy_tail, sizeof(policy)) >= sizeof(policy)) {
+        kenzo_boot_policy_status = EINVAL;
+        return EINVAL;
+    }
 
     kenzo_mkdir_p(p, scratch, "/private/var/db", 0755);
     kenzo_mkdir_p(p, scratch, "/private/var/db/com.apple.xpc.launchd", 0755);
