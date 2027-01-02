@@ -107,7 +107,7 @@ def compile_storage_driver(record, source, destination, extra_includes):
     command += [
         "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-c99-designator",
         "-Wno-reorder-init-list", "-Wno-deprecated-enum-enum-conversion",
-        "-Wno-unnecessary-virtual-specifier", "-Wno-deprecated-declarations",
+        "-Wno-unknown-warning-option", "-Wno-unnecessary-virtual-specifier", "-Wno-deprecated-declarations",
         "-I", str(ROOT / ".cache/xnu-work/osfmk"), "-I", str(STORAGE_INCLUDE),
         *extra_includes,
     ]

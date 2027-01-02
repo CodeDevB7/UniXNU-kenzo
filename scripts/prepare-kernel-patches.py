@@ -70,3 +70,14 @@ for hdr_name in ("NativeKeyStoreKeybagFile.h", "NativeKeyStoreIdentityFile.h"):
             raise SystemExit(f"cannot locate <sys/vnode_if.h> include in {hdr_path}")
         hdr_path.write_text(hdr_text.replace("#include <sys/vnode_if.h>\n", aks_guard, 1))
         print(f"Added XNU-10063 VNODE_LOOKUP_NOFOLLOW_ANY fallback to {hdr_path}.")
+
+# 4. Guard Xcode 26.3+ -Wno-unnecessary-virtual-specifier with -Wno-unknown-warning-option
+#    in upstream scripts/build-arm-driver.py so macos-15 (Xcode 26.0.1) builds cleanly too.
+arm_driver_script = root / "scripts/build-arm-driver.py"
+if arm_driver_script.is_file():
+    ad_text = arm_driver_script.read_text()
+    target_flag = "'-Wno-unnecessary-virtual-specifier'"
+    guarded_flag = "'-Wno-unknown-warning-option', '-Wno-unnecessary-virtual-specifier'"
+    if target_flag in ad_text and "-Wno-unknown-warning-option" not in ad_text:
+        arm_driver_script.write_text(ad_text.replace(target_flag, guarded_flag, 1))
+        print(f"Guarded -Wno-unnecessary-virtual-specifier in {arm_driver_script}.")

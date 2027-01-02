@@ -284,7 +284,8 @@ public:
         cmd += [
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
             "-Wno-c99-designator", "-Wno-reorder-init-list",
-            "-Wno-deprecated-enum-enum-conversion", "-Wno-unnecessary-virtual-specifier",
+            "-Wno-deprecated-enum-enum-conversion", "-Wno-unknown-warning-option",
+            "-Wno-unnecessary-virtual-specifier",
             "-I", str(ROOT / ".cache/xnu-work/osfmk"),
             "-I", str(ROOT / "kits/kenzo"),
         ]
