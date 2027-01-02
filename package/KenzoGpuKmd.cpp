@@ -98,11 +98,12 @@ constexpr uint32_t kRbbmFaultMask =
 // vm_page_find_contiguous(1024) (4 MiB) to scan 300k+ pages and fail.
 // Default 224 MiB (7 x 32 MiB slabs) preserves headroom within Kenzo's 1,312 MiB
 // owned_memory_size while remaining tunable via boot-arg kenzo-gpu-pool-mb=<0|64..320>.
-constexpr uint32_t kDmaPoolMaxSlabs     = 10U;
-constexpr uint32_t kDmaPoolDefaultMb    = 224U;
-constexpr uint32_t kDmaPoolMaxMb        = 320U;
-constexpr uint32_t kDmaPoolSlabPagesMax = 8192U; // 32 MiB = 8192 x 4 KiB pages
-constexpr uint32_t kDmaPoolBitmapBytes  = kDmaPoolSlabPagesMax / 8U; // 1024 B per slab
+constexpr uint32_t kDmaPoolMaxSlabs      = 10U;
+constexpr uint32_t kDmaPoolDefaultMb     = 224U;
+constexpr uint32_t kDmaPoolMaxMb         = 320U;
+constexpr uint32_t kDmaPoolSlabPagesMax  = 8192U; // 32 MiB = 8192 x 4 KiB pages
+constexpr uint32_t kDmaPoolBitmapBytes   = kDmaPoolSlabPagesMax / 8U; // 1024 B per slab
+constexpr uint32_t kDmaPoolLowWaterPages = 4096U; // 16 MiB free low-water threshold for NativeAdrenoParamsMemoryPressure
 
 struct GpuDmaSlab {
     IOBufferMemoryDescriptor *desc = nullptr;
@@ -303,6 +304,20 @@ static inline void poolSetPage(GpuDmaSlab &slab, uint32_t p, bool used)
     }
 }
 
+// Caller must hold gHw.poolLock. Signals NativeAdrenoParamsMemoryPressure proactively
+// once total free pages across all slabs dip below 16 MiB so userspace trims caches before OOM.
+static inline void updatePoolPressureLocked()
+{
+    uint32_t freePages = 0U;
+    for (uint32_t s = 0U; s < gHw.poolSlabCount; ++s) {
+        if (gHw.poolSlabs[s].totalPages > gHw.poolSlabs[s].usedPages) {
+            freePages += (gHw.poolSlabs[s].totalPages - gHw.poolSlabs[s].usedPages);
+        }
+    }
+    const uint32_t low = (gHw.poolSlabCount > 0U && freePages < kDmaPoolLowWaterPages) ? 1U : 0U;
+    __atomic_store_n(&gHw.poolPressure, low, __ATOMIC_RELEASE);
+}
+
 static bool dmaPoolAlloc(uint64_t bytes,
                          uint32_t alignLog2,
                          int32_t *outSlab,
@@ -342,8 +357,8 @@ static bool dmaPoolAlloc(uint64_t bytes,
                     *outNumPages = numPages;
                     *outPa = slab.pa + (static_cast<uint64_t>(start) << 12);
                     *outVa = slab.va + (static_cast<size_t>(start) << 12);
+                    updatePoolPressureLocked();
                     IOLockUnlock(gHw.poolLock);
-                    __atomic_store_n(&gHw.poolPressure, 0U, __ATOMIC_RELEASE);
                     return true;
                 }
                 const uint32_t next = start + run + 1U;
@@ -374,8 +389,8 @@ static bool dmaPoolAlloc(uint64_t bytes,
                         *outNumPages = numPages;
                         *outPa = slab.pa + (static_cast<uint64_t>(ustart) << 12);
                         *outVa = slab.va + (static_cast<size_t>(ustart) << 12);
+                        updatePoolPressureLocked();
                         IOLockUnlock(gHw.poolLock);
-                        __atomic_store_n(&gHw.poolPressure, 0U, __ATOMIC_RELEASE);
                         return true;
                     }
                     const int32_t next = start + static_cast<int32_t>(badIdx) - static_cast<int32_t>(numPages);
@@ -408,8 +423,8 @@ static void dmaPoolFree(int32_t slabIdx, uint32_t startPage, uint32_t numPages)
             }
         }
     }
+    updatePoolPressureLocked();
     IOLockUnlock(gHw.poolLock);
-    __atomic_store_n(&gHw.poolPressure, 0U, __ATOMIC_RELEASE);
 }
 
 static inline uint32_t hwRd32(uintptr_t base, uint32_t dwordOff)
